@@ -26,6 +26,10 @@ CC = {"ra":"1","t":"1","f":"0","hi":"(!M.c&&!M.z)","ls":"(M.c||M.z)","cc":"(!M.c
       "vs":"(M.v)","pl":"(!M.n)","mi":"(M.n)","ge":"(M.n==M.v)","lt":"(M.n!=M.v)",
       "gt":"(!M.z&&M.n==M.v)","le":"(M.z||M.n!=M.v)"}
 SZ = {"b":1,"w":2,"l":4}
+# Longwords the program's loader adds a base to: offset -> C name of the base
+# (--relocs, from selfreloc.py). The value in the file is an offset from it.
+RELOCS = {}
+RELOC_BASE = {"self":"g_seg_base", "code1":"m68k_code1_base", "a5":"m68k_a5_base"}
 
 
 def size_of(mn):
@@ -53,6 +57,9 @@ def norm_op(tok):
 
 def parse(tok,sz):
     t=norm_op(tok)
+    if (m:=re.fullmatch(r"@(\w+)\+(0x[0-9a-f]+)(#?)",t)):       # relocated; see relocated_ops
+        v=f"({m.group(1)}+{m.group(2)}u)"
+        return Op(r=v) if m.group(3) else mem(v,sz)
     if (m:=re.fullmatch(r"d(\d)",t)):
         n=int(m.group(1))
         r = f"M.d[{n}]" if sz==4 else f"(uint{sz*8}_t)M.d[{n}]"
@@ -90,7 +97,11 @@ def parse(tok,sz):
     if (m:=re.fullmatch(r"(-?\$?[0-9a-fA-F]+)\(pc\)",t)):
         off=int(m.group(1).replace("$","0x"),0)&0xFFFFFFFF; return mem(f"(g_seg_base+0x{off:x}u)",sz)
     if (m:=re.fullmatch(r"\$?([0-9a-fA-F]+)\.(w|l)",t)):
-        return mem(f"0x{int(m.group(1),16):x}u",sz)
+        v=int(m.group(1),16)
+        # The word form is sign-extended. `pea $ffff8000.w` is how a compiler
+        # pushes a small negative long, and it is written $8000.w.
+        if m.group(2)=="w" and v&0x8000: v|=0xFFFF0000
+        return mem(f"0x{v:x}u",sz)
     return None
 
 
@@ -122,6 +133,28 @@ def not_68000(code, start, probe=16, window=96):
     return False
 
 
+def relocated_ops(ins, ops):
+    """Rewrite the operands whose longword the loader relocates as "@base+0xNN"
+    (an address), or "@base+0xNN#" (an immediate).
+
+    Only `<address>.l` and a longword immediate can hold one. With two of them
+    the source comes first in the instruction, straight after the opcode."""
+    at=[o for o in range(ins.address+2, ins.address+ins.size-3, 2) if o in RELOCS]
+    if not at: return ops
+    long=[i for i,t in enumerate(ops) if re.fullmatch(r"\$[0-9a-fA-F]+\.l",t.strip())
+          or (t.strip().startswith("#") and ins.mnemonic.endswith((".l","movea.l")))]
+    if len(long)==1: where={o:long[0] for o in at}
+    elif len(long)==2: where={o:long[0] if o==ins.address+2 else long[1] for o in at}
+    else: where={}
+    if len(at)>len(long): raise ValueError("relocated longword in no operand")
+    ops=list(ops)
+    for o,i in where.items():
+        v=int.from_bytes(ins.bytes[o-ins.address:o-ins.address+4],"big")
+        if RELOCS[o]=="g_seg_base": v=(v-4)&0xFFFFFFFF    # counts the 4-byte header; g_seg_base does not
+        ops[i]=f"@{RELOCS[o]}+0x{v:x}"+("#" if ops[i].strip().startswith("#") else "")
+    return ops
+
+
 def ops_of(ins):
     out,depth,cur="",0,""
     res=[]
@@ -131,7 +164,7 @@ def ops_of(ins):
         if ch==',' and depth==0: res.append(cur); cur=""
         else: cur+=ch
     if cur.strip(): res.append(cur)
-    return res
+    return relocated_ops(ins,res) if RELOCS else res
 
 
 def unimpl(ins):
@@ -164,41 +197,42 @@ def regref(r):    # 'd3'->'M.d[3]', 'a5'->'M.a[5]'
 def indirect_call(tok):
     t=norm_op(tok)
     if (m:=re.fullmatch(r"(-?\$?[0-9a-fA-F]+)\(a5\)",t)):
-        return f"m68k_jt_call(0x{int(m.group(1).replace('$','0x'),0)&0xffff:x}u);"
-    if (m:=re.fullmatch(r"\(a(\d)\)",t)): return f"m68k_call(M.a[{m.group(1)}]);"
+        return f"MR_JT_CALL(0x{int(m.group(1).replace('$','0x'),0)&0xffff:x}u,@RET@);"
+    if (m:=re.fullmatch(r"\(a(\d)\)",t)): return f"MR_CALL(M.a[{m.group(1)}],@RET@);"
     if (m:=re.fullmatch(r"(-?\$?[0-9a-fA-F]+)\(a(\d)\)",t)):
-        d=int(m.group(1).replace("$","0x"),0); n=int(m.group(2)); return f"m68k_call(M.a[{n}]+{d});"
+        d=int(m.group(1).replace("$","0x"),0); n=int(m.group(2)); return f"MR_CALL(M.a[{n}]+{d},@RET@);"
     if (m:=re.fullmatch(r"(-?\$?[0-9a-fA-F]+)\(pc\)",t)):    # pc-relative -> local call
-        return f"m68k_call(g_seg_base+0x{int(m.group(1).replace('$','0x'),0)&0xffffffff:x}u);"
+        return f"MR_CALL(g_seg_base+0x{int(m.group(1).replace('$','0x'),0)&0xffffffff:x}u,@RET@);"
     o=parse(t,4)
-    if o and o.addr is not None: return f"m68k_call({o.addr});"
+    if o and o.addr is not None: return f"MR_CALL({o.addr},@RET@);"
     return None
 
 
 def indirect_jump(tok):
     """A jmp is a tail transfer (goto/tail-call), NOT a subroutine call: it must
-    not push a return address. Mirror indirect_call but with m68k_jump."""
+    not push a return address. Mirror indirect_call but with MR_JUMP."""
     t=norm_op(tok)
     if (m:=re.fullmatch(r"(-?\$?[0-9a-fA-F]+)\(a5\)",t)):
-        return f"m68k_jt_jump(0x{int(m.group(1).replace('$','0x'),0)&0xffff:x}u);"
-    if (m:=re.fullmatch(r"\(a(\d)\)",t)): return f"m68k_jump(M.a[{m.group(1)}]);"
+        return f"MR_JT_JUMP(0x{int(m.group(1).replace('$','0x'),0)&0xffff:x}u);"
+    if (m:=re.fullmatch(r"\(a(\d)\)",t)): return f"MR_JUMP(M.a[{m.group(1)}]);"
     if (m:=re.fullmatch(r"(-?\$?[0-9a-fA-F]+)\(a(\d)\)",t)):
-        d=int(m.group(1).replace("$","0x"),0); n=int(m.group(2)); return f"m68k_jump(M.a[{n}]+{d});"
+        d=int(m.group(1).replace("$","0x"),0); n=int(m.group(2)); return f"MR_JUMP(M.a[{n}]+{d});"
     if (m:=re.fullmatch(r"(-?\$?[0-9a-fA-F]+)\(pc\)",t)):
-        return f"m68k_jump(g_seg_base+0x{int(m.group(1).replace('$','0x'),0)&0xffffffff:x}u);"
+        return f"MR_JUMP(g_seg_base+0x{int(m.group(1).replace('$','0x'),0)&0xffffffff:x}u);"
     if (m:=re.fullmatch(r"(-?\$?[0-9a-fA-F]+)?\(a(\d),(d|a)(\d)\.(w|l)\)",t)):   # jmp d(An,Xn): MPW's %A5Init and glue
         d=int((m.group(1) or "0").replace("$","0x"),0); n=int(m.group(2))
         xr=m.group(3); xn=int(m.group(4)); xl=m.group(5)=="l"
         idx=f"M.{xr}[{xn}]" if xl else f"(int32_t)(int16_t)M.{xr}[{xn}]"
-        return f"m68k_jump(M.a[{n}]+{d}+{idx});"
+        return f"MR_JUMP(M.a[{n}]+{d}+{idx});"
     # Computed jump (the 68k switch). Lifted for completeness; note that
     # m68k_jump can only resolve a registered function start, so a computed
     # target landing mid-function still fails -- see ROADMAP, entry dispatch.
+    if (m:=re.fullmatch(r"@(\w+)\+(0x[0-9a-f]+)",t)): return f"MR_JUMP({m.group(1)}+{m.group(2)}u);"
     if (m:=re.fullmatch(r"(-?\$?[0-9a-fA-F]+)\(pc,(d|a)(\d)\.(w|l)\)",t)):
         off=int(m.group(1).replace("$","0x"),0)&0xFFFFFFFF
         xr=m.group(2); xn=int(m.group(3)); xl=m.group(4)=="l"
         idx=f"M.{xr}[{xn}]" if xl else f"(int32_t)(int16_t)M.{xr}[{xn}]"
-        return f"m68k_jump(g_seg_base+0x{off:x}u+{idx});"
+        return f"MR_JUMP(g_seg_base+0x{off:x}u+{idx});"
     return None
 
 
@@ -241,7 +275,16 @@ def emit_inner(ins, targets):
         if not a or not b: return None
         C.extend(a.pre); C.extend(b.pre); return a,b
 
-    if base in ("move",):
+    if base in ("move",) and any(o.strip() in ("sr","ccr") for o in ops):
+        # Seen from a program that only masks interrupts around a list update:
+        # the condition codes are real, the rest of SR reads as supervisor mode.
+        if ops[1].strip() in ("sr","ccr"):
+            a=P(ops[0],2)
+            if a: C.extend(a.pre); C.append(f"m68k_set_ccr({a.r});"); C.extend(a.post)
+            else: C.append(unimpl(ins))
+        else:
+            b=P(ops[1],2); C.extend(b.pre); C.append(b.w("(m68k_ccr()|0x2000u)")); C.extend(b.post)
+    elif base in ("move",):
         # Operand order matters when both operands touch the same address
         # register. The 68000 fetches the source -- applying its postincrement
         # -- and only then computes the destination address. The Pascal epilogue
@@ -287,7 +330,8 @@ def emit_inner(ins, targets):
         a=P(ops[0]); n=P(ops[1],4).areg
         C.append(f"M.a[{n}]={a.addr};" if a and a.addr is not None and n is not None else unimpl(ins))
     elif base=="pea":
-        a=P(ops[0]); C.append(f"SP-=4; m68k_w32(SP,{a.addr});" if a and a.addr is not None else unimpl(ins))
+        # The address comes first: `pea $c(a7)` means A7 before the push.
+        a=P(ops[0]); C.append(f"{{ uint32_t _r={a.addr}; SP-=4; m68k_w32(SP,_r); }}" if a and a.addr is not None else unimpl(ins))
     elif base=="clr":
         b=P(ops[0]); C.extend(b.pre); C.append(b.w("0")); C.append(f"fl_logic(0,{sz});"); C.extend(b.post)
     elif base=="tst":
@@ -404,6 +448,15 @@ def emit_inner(ins, targets):
                         C.append(f"  m68k_w{sz*8}(_ea+{off}u,{regref(r)});")
                 C.append("}")
             else: C.append(unimpl(ins))
+    elif base=="movep":
+        # Every other byte, the way 8-bit peripherals sit on a 16-bit bus.
+        load=re.fullmatch(r"\s*d\d\s*",ops[1]) is not None
+        m=P(ops[0] if load else ops[1]); n=dnum(ops[1] if load else ops[0])
+        if m and m.addr is not None:
+            at=[f"m68k_r8({m.addr}+{2*i})" for i in range(sz)]
+            if load: C.append(f"{'SET_DW' if sz==2 else 'SET_DL'}({n},"+"|".join(f"({r}<<{8*(sz-1-i)})" for i,r in enumerate(at))+");")
+            else: C+=[f"m68k_w8({m.addr}+{2*i},M.d[{n}]>>{8*(sz-1-i)});" for i in range(sz)]
+        else: C.append(unimpl(ins))
     elif base in ("addx","subx"):
         # Register and predecrement-memory forms both exist; the flags come from
         # fl_addx / fl_subx, whose Z is sticky.
@@ -447,18 +500,20 @@ def emit_inner(ins, targets):
         C.extend(a.pre)
         if base=="divs":
             C.append(f"{{ int16_t _s=(int16_t)({a.r}); if(_s){{ int32_t _dd=(int32_t)M.d[{n}];"
-                     f" uint32_t _q=(uint32_t)(_dd/_s), _r=(uint32_t)(_dd%_s);"
-                     f" SET_DL({n},((_r&0xffff)<<16)|(_q&0xffff)); fl_logic(_q,2); }} }}")
+                     f" uint32_t _q=(uint32_t)((int64_t)_dd/_s), _r=(uint32_t)((int64_t)_dd%_s);"
+                     f" if((int32_t)_q!=(int16_t)_q){{ M.v=1; M.c=0; }} else {{"
+                     f" SET_DL({n},((_r&0xffff)<<16)|(_q&0xffff)); fl_logic(_q,2); }} }} }}")
         else:
             C.append(f"{{ uint16_t _s=(uint16_t)({a.r}); if(_s){{ uint32_t _dd=M.d[{n}];"
                      f" uint32_t _q=_dd/_s, _r=_dd%_s;"
-                     f" SET_DL({n},((_r&0xffff)<<16)|(_q&0xffff)); fl_logic(_q,2); }} }}")
+                     f" if(_q>0xffff){{ M.v=1; M.c=0; }} else {{"      # overflow leaves Dn alone
+                     f" SET_DL({n},((_r&0xffff)<<16)|(_q&0xffff)); fl_logic(_q,2); }} }} }}")
         C.extend(a.post)
     elif base in ("btst","bset","bclr","bchg"):
         a=P(ops[0]); b=P(ops[1] if len(ops)>1 else ops[0])
         onreg = re.fullmatch(r"\s*d\d\s*",(ops[1] if len(ops)>1 else "")) is not None
         modw = 32 if onreg else 8
-        if onreg: b=parse(ops[1],4)     # a data register is tested/changed as 32 bits
+        b=parse(ops[1] if len(ops)>1 else ops[0], 4 if onreg else 1)   # 32 bits of a register, or one byte
         bit = f"({a.r}%{modw})" if a.imm is None else f"{a.imm%modw}"
         C.extend(b.pre)
         C.append(f"M.z=(({b.r}>>{bit})&1)==0;")
@@ -468,12 +523,13 @@ def emit_inner(ins, targets):
         C.extend(b.post)
     elif base in ("jsr","bsr"):
         t=btarget(ops[0])
-        C.append(f"m68k_call(g_seg_base+0x{t:x}u);" if t is not None else (indirect_call(ops[0]) or unimpl(ins)))
+        call=f"MR_CALL(g_seg_base+0x{t:x}u,@RET@);" if t is not None else (indirect_call(ops[0]) or unimpl(ins))
+        C.append(call.replace("@RET@",f"g_seg_base+0x{ins.address+ins.size:x}u"))
     elif base=="jmp":
         t=btarget(ops[0])
         if t is not None: C.append(brto(t,ins)); term=True; targets.add(t)
-        else: C.append(indirect_jump(ops[0]) or unimpl(ins)); C.append("return;"); term=True
-    elif base=="rts": C.append("m68k_rts(); return;"); term=True
+        else: C.append(indirect_jump(ops[0]) or unimpl(ins)); C.append(f"MR_END(g_seg_base+0x{ins.address:x}u);"); term=True
+    elif base=="rts": C.append("MR_RTS();"); term=True
     elif base=="nop": C.append(";")
     elif base=="bra": t=btarget(ops[0]); C.append(brto(t,ins)); term=True; targets.add(t)
     elif re.fullmatch(r"b(hi|ls|cc|hs|cs|lo|ne|eq|vc|vs|pl|mi|ge|lt|gt|le)",base):
@@ -596,6 +652,15 @@ def switch_tables(code):
             targets.append(t); p += 2
             if t >= tab + 2: stop = min(stop, t)
         if targets: found[tab] = (p, targets)
+    # The Gestalt glue Apple's libraries link in looks a selector up in a table
+    # of (selector, offset from the table) longs ending in a zero selector, then
+    # does `lea table(pc),a1` / `adda.l (a0),a1` / `jmp (a1)`.
+    for m in re.finditer(rb"\xb2\x98\x67\x06\x4a\x98\x67.\x60\xf6\x43\xfa(..)\xd3\xd0\x4e\xd1", code, re.S):
+        tab = m.start(1) + int.from_bytes(m.group(1), "big", signed=True)
+        p, targets = tab, []
+        while 0 <= p <= len(code) - 8 and code[p:p+4] != b"\0\0\0\0":
+            targets.append(tab + int.from_bytes(code[p+4:p+8], "big")); p += 8
+        if targets and all(p + 8 <= t < len(code) and not t & 1 for t in targets): found[tab] = (p + 8, targets)
     return found
 
 
@@ -614,6 +679,8 @@ def decode_stream(code, start, end, resync):
     recorded as data and the decode resumes there."""
     stream=[]; pc=start
     while pc<end:
+        if pc in SYMBOLS:
+            stream.append(("symbol",pc)); pc=SYMBOLS[pc]; continue
         if pc in SWITCH_TABLES:
             stop,targets=SWITCH_TABLES[pc]
             stream.append(("table",pc,targets)); pc=stop; continue
@@ -691,13 +758,14 @@ def lift_function(code, seg, start, end):
     # addressable from outside.
     boundaries=[it[1].address if it[0]=="ins" else it[1]
                 for it in stream if it[0] in ("ins","trapdata")]
-    name=f"fn_{seg}_{start:04x}"; L=[f"void {name}(uint32_t entry){{"]
+    name=f"fn_{seg}_{start:04x}"; L=[f"MR_FUNC({name}){{"]
     if boundaries:
         L.append("  if(entry) switch(entry-g_seg_base){")
         for b in boundaries: L.append(f"   case 0x{b:x}u: goto L{b:x};")
-        L.append("   default: m68k_entry_miss(entry); return; }")
+        L.append("   default: MR_ENTRY_MISS(entry); }")
     emitted=set(); last_term=True
     for it in stream:
+        if it[0]=="symbol": continue
         if it[0]=="table":
             L.append(f"  /* {it[1]:04x} switch table: {len(it[2])} cases */"); continue
         if it[0]=="dispatch":
@@ -714,7 +782,7 @@ def lift_function(code, seg, start, end):
             STAT["total"]+=1
             if len(b)>=2 and 0xA0<=b[0]<=0xAF:
                 w=(b[0]<<8)|b[1]
-                STAT["traps"]+=1; L.append(f"  m68k_trap(0x{w:04x});")
+                STAT["traps"]+=1; at=f"g_seg_base+0x{addr:x}u"
                 # Auto-pop (bit 10 of a Toolbox trap): the dispatcher returns to
                 # the address on the stack instead of to the instruction after
                 # the trap. The package glue uses it -- it pops its return
@@ -722,8 +790,9 @@ def lift_function(code, seg, start, end):
                 # *is* the return. Without this the lifted code runs on into
                 # whatever follows, which is the next glue entry.
                 if (w & 0xF800) == 0xA800 and (w & 0x0400):
-                    L.append("  m68k_rts(); return;   /* auto-pop trap returns */")
+                    L.append(f"  MR_TRAP_RTS(0x{w:04x},{at});   /* auto-pop trap returns */")
                     last_term=True; continue
+                L.append(f"  MR_TRAP(0x{w:04x},{at});")
             else: L.append(f"  /* data {b.hex()} */")
             last_term=False; continue
         ins=it[1]
@@ -731,11 +800,13 @@ def lift_function(code, seg, start, end):
         STAT["total"]+=1
         stmts,term=emit(ins,targets); last_term=term
         L.append(f"  /* {ins.address:04x} {ins.mnemonic} {ins.op_str} */")
+        if ins.address in HOOKS: L.append(f"  {HOOKS.pop(ins.address)}();")
         L+= [f"  {s}" for s in stmts]
     if not last_term and end < len(code):
-        L.append(f"  m68k_jump(g_seg_base+0x{end:x}u); return; /* fall-through */")
+        L.append(f"  MR_JUMP(g_seg_base+0x{end:x}u); /* fall-through */")
     for t in sorted(targets - emitted):
-        L.append(f" L{t:x}: m68k_jump(g_seg_base+0x{t:x}u); return;")
+        L.append(f" L{t:x}: MR_JUMP(g_seg_base+0x{t:x}u);")
+    L.append(f"  MR_END(g_seg_base+0x{end:x}u);")
     L.append("}")
     return name,"\n".join(L),start,end
 
@@ -752,13 +823,25 @@ def looks_like_prologue(code, off):
     return 0x4E50 <= w <= 0x4E57 or w == 0x48E7
 
 
-def after_names(code):
-    """Offsets just past the MacsBug symbols MPW and CodeWarrior leave after a
+HOOKS = {}                  # offset -> host function to call before the instruction there
+
+def read_hooks(path, seg):
+    """Lines of `<segment> <offset> <function>`; # starts a comment."""
+    out={}
+    for line in open(path):
+        f=line.split("#")[0].split()
+        if f and int(f[0],0)==seg: out[int(f[1],0)]=f[2]
+    return out
+
+SYMBOLS = {}                # symbol offset -> offset past it, for the segment being lifted
+
+def symbol_spans(code):
+    """{begin: end} of the MacsBug symbols MPW and CodeWarrior leave after a
     routine's rts / jmp (a0): a length byte with the high bit set, the name, pad,
     then a word counting constant bytes. A linear decode reads them as code and
     drifts, so the routine that follows looks mid-instruction."""
     ok=set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_%.@ ")
-    out=set()
+    out={}
     for p in range(0, len(code)-4, 2):
         w=code[p:p+2]
         if w in (b"Nu", b"N\xd0"): q=p+2
@@ -772,8 +855,24 @@ def after_names(code):
         end=at+n; end+=end&1
         if end+2>len(code): continue
         end+=2+int.from_bytes(code[end:end+2],"big"); end+=end&1
-        if end<=len(code): out.add(end)
+        if end<=len(code): out[q]=end
     return out
+
+
+def after_names(code):
+    """Offsets just past each symbol: where the next routine starts."""
+    return set(symbol_spans(code).values())
+
+
+def sweep(code):
+    """Every instruction of the segment in order, stepping over symbols and
+    switch tables. Read as code they yield junk calls and branches, whose
+    targets then cut real routines in pieces."""
+    skip=sorted([*SYMBOLS.items(), *((t,stop) for t,(stop,_) in SWITCH_TABLES.items())])
+    pc=0
+    for begin,end in skip+[(len(code),len(code))]:
+        if begin>pc: yield from md.disasm(code[pc:begin], pc)
+        pc=max(pc,end)
 
 
 def confirm_starts(code, offs, trusted):
@@ -818,16 +917,28 @@ def main():
     ap.add_argument("segfile"); ap.add_argument("--seg",type=int,required=True)
     ap.add_argument("--jt",required=True); ap.add_argument("-o","--out",default="src/gen")
     ap.add_argument("--entry",default="",help="extra function offsets, comma-sep hex (e.g. 0x3838)")
+    ap.add_argument("--relocs",help="relocs.json from selfreloc.py: longwords the program relocates as it starts")
+    ap.add_argument("--hooks",help="file of `<segment> <offset> <function>`: call the C function, with M live, before that instruction")
     a=ap.parse_args(); os.makedirs(a.out,exist_ok=True)
     raw=open(a.segfile,"rb").read(); code=raw[4:]     # skip 4-byte seg header
     jt=json.load(open(a.jt))
-    SWITCH_TABLES.clear(); SWITCH_TABLES.update(switch_tables(code))
     in_table=lambda x: any(t-4 <= x < stop for t,(stop,_) in SWITCH_TABLES.items())   # and its jmp
+    called=set()                                           # known from relocated jsr / jmp
+    if a.relocs:
+        rl=json.load(open(a.relocs))
+        RELOCS.update({int(o,16):RELOC_BASE[b] for o,b in rl["relocs"].get(str(a.seg),{}).items()})
+        called|=set(rl["calls"].get(str(a.seg),[]))
+        code=code[:rl["end"].get(str(a.seg),len(code))]    # the tables themselves are not code
+        for o,b in RELOCS.items():                         # a function passed by address
+            t=int.from_bytes(code[o:o+4],"big")-4
+            if b==("m68k_code1_base" if a.seg==1 else "g_seg_base") and 0<=t<len(code)-2 and code[t:t+2]==b"\x4e\x56": called.add(t)
+    SWITCH_TABLES.clear(); SWITCH_TABLES.update(switch_tables(code))
+    SYMBOLS.clear(); SYMBOLS.update(symbol_spans(code))
     # function starts = jump-table entries for this segment + every intra-segment
     # bsr/jsr call target (local subroutines that have no jump-table entry).
-    starts={e["offset"] for e in jt["entries"] if e["thunk"] and e["segment"]==a.seg}
+    starts={e["offset"] for e in jt["entries"] if e["thunk"] and e["segment"]==a.seg} | called
     branches=[]                                            # (from_addr, target) for bra/bcc/dbcc/jmp
-    for ins in md.disasm(code, 0):
+    for ins in sweep(code):
         if not ins.id: continue
         mn=ins.mnemonic.split(".")[0]; op=ins.op_str.strip()
         pcrel=re.fullmatch(r"(-?\$?[0-9a-fA-F]+)\(pc\)",op)
@@ -885,6 +996,7 @@ def main():
     offs=confirm_starts(code, offs, trusted)
     midins=before-len(offs)
     bounds=list(zip(offs, offs[1:]+[len(code)]))
+    if a.hooks: HOOKS.update(read_hooks(a.hooks,a.seg))
     fns=[]
     for start,end in bounds:
         if start>=len(code): continue
@@ -892,6 +1004,9 @@ def main():
     out=[f'#include "macrecomp/m68k.h"',
          f"/* auto-generated by lift68k.py from CODE {a.seg} -- do not edit */",
          f"static uint32_t g_seg_base = 0; /* segment load base; set by register_seg_{a.seg} */",""]
+    if a.hooks:
+        if HOOKS: raise SystemExit("no instruction at hook offset "+", ".join(f"{o:#x}" for o in HOOKS))
+        out+=[f"void {f}(void);" for f in sorted(set(read_hooks(a.hooks,a.seg).values()))]
     out+=[c for _,c,_,_ in fns]
     out.append(f"\nvoid register_seg_{a.seg}(uint32_t base){{")
     out.append(f"  g_seg_base = base;")

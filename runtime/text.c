@@ -261,7 +261,7 @@ static int text_trap(uint16_t w)
     else { n = (int)(int16_t)pop16(); text = (uint32_t)rd(SP); SP += 2; text += pop32(); }  /* DrawText, TextWidth(buffer, first, count) */
     if (!drawing) { m68k_w16(SP, (uint32_t)width(&f, port, text, n) & 0xFFFF); return 1; }
     if (tx_drawing) tx_drawing(0, n, text);
-    draw(&f, port, text, n);
+    if (n > 0) draw(&f, port, text, n);
     if (tx_drawing) tx_drawing(1, n, text);
     return 1;
 }

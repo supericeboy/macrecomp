@@ -22,6 +22,9 @@ ROM is only called, never read. Bring your own; neither file belongs in this rep
 --system is the resource fork of the Mac's System file. The colour conversions are in its
 PACK 12, not in the ROM, and are compared only with it.
 
+--fonts is a folder of font files' resource forks (*.rsrc, FOND and NFNT); text is only
+compared with it.
+
 Drawing is compared pixel by pixel: the ROM draws into a bitmap in memory, in an old or a
 colour port of any depth with random regions, pen, patterns and colours, and so do we from
 a copy of the same memory. The top bit of a 16-bit pixel is not compared.

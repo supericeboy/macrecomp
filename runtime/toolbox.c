@@ -1967,6 +1967,7 @@ void m68k_trap(uint16_t raw){
 
 /* ---- exports for a host trap hook ---- */
 uint32_t mr_res_get(uint32_t type, int id){ return res_get(type, id); }
+uint32_t mr_resource(uint32_t type, int id){ return res_get(type, id); }      /* for text.c */
 uint32_t mr_new_handle(uint32_t n){ uint32_t p=heap_alloc(n?n:4), h=heap_alloc(4); if(!p||!h) return 0; m68k_w32(h,p); hsz_set(h,n); return h; }
 uint32_t mr_handle_size(uint32_t h){ return hsz_get(h); }
 /* For region.c. The bump heap never frees, so a region keeps the room it once had and

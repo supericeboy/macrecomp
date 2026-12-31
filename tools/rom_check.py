@@ -47,6 +47,7 @@ class Mac:
         s.u=u=Uc(UC_ARCH_M68K,UC_MODE_BIG_ENDIAN); u.ctl_set_cpu_model(UC_CPU_M68K_M68040)
         s.ram0=s.ram0[:0x800000]+rom+s.ram0[0x900000:]      # the ROM's 24-bit address
         s.mem=ctypes.create_string_buffer(s.ram0,0x1000000); p=ctypes.addressof(s.mem); u.mem_map_ptr(0,0x1000000,UC_PROT_ALL,p)
+        u.mem_map_ptr(0xFC000000,0x100000,UC_PROT_ALL,p+0xC00000)     # slot C, where STACK and ARENA are, in 32-bit form
         u.mem_map(0x40800000,0x100000); u.mem_write(0x40800000,rom); u.mem_map(0x50F00000,0x100000)
         s.bad=None
         def un(u,acc,a,n,v,_):                      # 24-bit Memory Manager: flags in the high byte of a pointer
@@ -65,8 +66,30 @@ class Mac:
             if n==10:                                                   # A-line: through the ROM's own dispatcher
                 sp-=8; u.mem_write(sp,struct.pack('>HIH',u.reg_read(UC_M68K_REG_SR)&0xFFFF,pc,0x28)); u.reg_write(UC_M68K_REG_A7,sp)
                 u.reg_write(UC_M68K_REG_PC,struct.unpack('>I',u.mem_read(0x28,4))[0]); return
-            if n==11 and op[0]==0xF4: u.reg_write(UC_M68K_REG_PC,pc+2); return      # cache flush
+            if n==11 and op[0]==0xF5 and op[2:]==b"\x4e\x7a":                   # ptest (An) ; movec mmusr,Rn: all is mapped as is
+                ext=int.from_bytes(u.mem_read(pc+4,2),'big')
+                if ext&0xFFF==0x805:
+                    u.reg_write((UC_M68K_REG_A0 if ext>>15 else UC_M68K_REG_D0)+(ext>>12&7),u.reg_read(UC_M68K_REG_A0+(op[1]&7))&0xFFFFF000|1)
+                    u.reg_write(UC_M68K_REG_PC,pc+6); return
+            if n==11 and op[0]==0xF6 and op[1]<0x28:                               # move16: 16 bytes, aligned
+                k=UC_M68K_REG_A0+(op[1]&7); form=op[1]>>3
+                if form==4:
+                    to=UC_M68K_REG_A0+(op[2]>>4&7); a,b=u.reg_read(k)&0xFFFFFFFF,u.reg_read(to)&0xFFFFFFFF
+                    u.reg_write(k,a+16)
+                    if to!=k: u.reg_write(to,b+16)
+                    size=4
+                else:
+                    a=u.reg_read(k)&0xFFFFFFFF; b=int.from_bytes(u.mem_read(pc+2,4),'big')
+                    if form<2: u.reg_write(k,a+16)
+                    if form&1: a,b=b,a
+                    size=6
+                u.mem_write(b&~15,bytes(u.mem_read(a&~15,16))); u.reg_write(UC_M68K_REG_PC,pc+size); return
+            if n==11 and (op[0]==0xF4 or op[0]==0xF5 and op[1]<0x20): u.reg_write(UC_M68K_REG_PC,pc+2); return      # cache flush
             s.bad=f'exception {n} pc {pc:x} {op.hex()}'; u.emu_stop()
+        def mmu(u,a,n,_):                           # SwapMMUMode loads the MMU: leave it off, both address maps are there
+            if bytes(u.mem_read(a,2))==b"\x4e\x7b" and u.mem_read(a+2,2)[1] in (3,4,5,6,7) or u.mem_read(a,2)[0]==0x4e and u.mem_read(a+1,1)[0]==0x7b and u.mem_read(a+2,2)[0]&15==8:
+                u.reg_write(UC_M68K_REG_PC,a+4)
+        u.hook_add(UC_HOOK_CODE,mmu,begin=0x40803E00,end=0x40804100)
         u.hook_add(UC_HOOK_MEM_UNMAPPED,un); u.hook_add(UC_HOOK_INTR,intr)
         s.a5=struct.unpack('>I',s.ram0[0x904:0x908])[0]
     def vec(s,w):
@@ -112,9 +135,12 @@ class Ours:
         src, lib = os.path.join(tmp, "x.c"), os.path.join(tmp, "x.so")
         with open(src, "w") as f:
             f.write('#include "macrecomp/m68k.h"\nM68K M; uint32_t g_watch_addr=MR_WATCH_OFF;\n'
-                    "void mr_watch_hit(uint32_t a,uint32_t v){(void)a;(void)v;} void *state(void){ return &M; }\n")
+                    "void mr_watch_hit(uint32_t a,uint32_t v){(void)a;(void)v;} void *state(void){ return &M; }\n"
+                    # handles for region.c: 64 slots of 32 KB
+                    "static int used; uint32_t mr_handle_new(uint32_t n){ (void)n; uint32_t h=0xD00000+4*used; m68k_w32(h,0xD01000+0x8000*(used++%64)); return h; }\n"
+                    "int mr_handle_resize(uint32_t h,uint32_t n){ return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; }\n")
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", "-I" + ROOT + "/include", src,
-                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", "-lm", "-o", lib], check=True)
+                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
         self.lib.state.restype = ctypes.POINTER(State)
         self.s, self.mac = self.lib.state().contents, mac
@@ -133,7 +159,7 @@ class Ours:
         for i in range(8): s.d[i], s.a[i] = 0xD0D0D000 + i, 0
         s.d[0], s.a[0], s.a[1], s.a[5], s.a[7] = d0 & 0xFFFFFFFF, a0, a1, self.mac.a5, sp
         s.x = s.n = s.z = s.v = s.c = 0
-        if not self.lib.tu_trap(w): return None
+        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w): return None
         e = s.a[7]
         return dict(sp=e - sp, out=self.peek(e, max(0, STACK - e)), arena=self.peek(ARENA, 0x400), d0=s.d[0], a0=s.a[0],
                     ccr=s.x << 4 | s.n << 3 | s.z << 2 | s.v << 1 | s.c)
@@ -277,6 +303,85 @@ def elementary(mac, ours, r, n):
         print(f"{name:14} " + ("not run" if worst is None else f"within {worst} units of the last place"))
 
 
+class Regions:
+    """The same regions on both sides, behind handles of each side's own."""
+    def __init__(self, mac, ours, count=3):
+        self.mac, self.ours = mac, ours
+        self.h = [[struct.unpack(">I", m.call(0xA8D8, ret=4)["out"])[0] for _ in range(count)] for m in (mac, ours)]
+
+    def bytes_of(self, side, i):
+        peek = self.ours.peek if side else lambda a, n: bytes(self.mac.u.mem_read(a, n))
+        at = struct.unpack(">I", peek(self.h[side][i], 4))[0] & 0xFFFFFF
+        return peek(at, min(struct.unpack(">H", peek(at, 2))[0], 0x8000))
+
+    def mirror(self, i):
+        b = self.bytes_of(0, i)
+        self.ours.poke(struct.unpack(">I", self.ours.peek(self.h[1][i], 4))[0], b)
+
+    def random(self, r, i, span=40):
+        """A few rectangles joined or cut out, made by the ROM."""
+        a, b = r.sample([k for k in range(len(self.h[0])) if k != i], 2)
+        rect = lambda k: self.mac.call(0xA8DE, P(">hhhhI", *box(r, span), self.h[0][k]))
+        rect(i)
+        for _ in range(r.choice((0, 0, 1, 2, 4, 7))):
+            rect(a)
+            self.mac.call(r.choice((0xA8E5, 0xA8E5, 0xA8E6, 0xA8E7)), P(">III", self.h[0][i], self.h[0][a], self.h[0][i]))
+
+
+def box(r, span):
+    """bottom, right, top, left"""
+    t, l = r.randrange(-span, span), r.randrange(-span, span)
+    return t + r.randrange(-1, span), l + r.randrange(-1, span), t, l
+
+
+def regions(mac, ours, r, n, only):
+    g = Regions(mac, ours)
+    small = lambda: r.randrange(-6, 7)
+
+    def rect(): b, q, t, l = box(r, 30); return P(">hhhh", t, l, b, q)
+    A, B, C = range(3)
+    calls = {     # name: trap, arguments (top of stack first; a letter is a region), space for a result
+        "SectRgn": (0xA8E4, lambda: (C, B, A), 0), "UnionRgn": (0xA8E5, lambda: (C, B, A), 0), "DiffRgn": (0xA8E6, lambda: (C, B, A), 0),
+        "XorRgn": (0xA8E7, lambda: (C, B, A), 0), "CopyRgn": (0xA8DC, lambda: (C, A), 0), "InsetRgn": (0xA8E1, lambda: (P(">hh", small(), small()), A), 0),
+        "OffsetRgn": (0xA8E0, lambda: (P(">hh", small(), small()), A), 0), "EmptyRgn": (0xA8E2, lambda: (A,), 2), "EqualRgn": (0xA8E3, lambda: (A, r.choice((A, B))), 2),
+        "PtInRgn": (0xA8E8, lambda: (A, P(">hh", r.randrange(-40, 60), r.randrange(-40, 60))), 2), "RectInRgn": (0xA8E9, lambda: (A, P(">I", ARENA)), 2),
+        "SetRectRgn": (0xA8DE, lambda: (P(">hhhh", *box(r, 30)), A), 0), "RectRgn": (0xA8DF, lambda: (P(">I", ARENA), A), 0), "SetEmptyRgn": (0xA8DD, lambda: (A,), 0),
+        "SectRect": (0xA8AA, lambda: (P(">III", ARENA + 16, ARENA + 8, ARENA),), 2), "UnionRect": (0xA8AB, lambda: (P(">III", ARENA + 16, ARENA + 8, ARENA),), 0),
+        "InsetRect": (0xA8A9, lambda: (P(">hhI", small(), small(), ARENA),), 0), "OffsetRect": (0xA8A8, lambda: (P(">hhI", small(), small(), ARENA),), 0),
+        "PtInRect": (0xA8AD, lambda: (P(">Ihh", ARENA, r.randrange(-30, 60), r.randrange(-30, 60)),), 2), "EmptyRect": (0xA8AE, lambda: (P(">I", ARENA),), 2),
+        "EqualRect": (0xA8A6, lambda: (P(">II", ARENA, r.choice((ARENA, ARENA + 8))),), 2), "Pt2Rect": (0xA8AC, lambda: (P(">Ihhhh", ARENA + 16, small(), small(), small(), small()),), 0),
+        "SetRect": (0xA8A7, lambda: (P(">hhhhI", small(), small(), small(), small(), ARENA),), 0), "AddPt": (0xA87E, lambda: (P(">Ihh", ARENA, small(), small()),), 0),
+        "SubPt": (0xA87F, lambda: (P(">Ihh", ARENA, small(), small()),), 0), "EqualPt": (0xA881, lambda: (P(">hhhh", *[r.randrange(2) for _ in range(4)]),), 2),
+    }
+    failed = 0
+    for name, (w, args, ret) in calls.items():
+        if only and name not in only: continue
+        bad = ran = 0
+        first = ""
+        uses = "Rgn" in name
+        for _ in range(n if not uses else max(1, n // 4)):
+            if uses:
+                for i in (A, B, C): g.random(r, i)
+                for i in (A, B, C): g.mirror(i)
+                before = [g.bytes_of(0, i).hex() for i in (A, B)]
+            a = args()
+            arena = rect() + rect()
+            x, y = [m.call(w, b"".join(P(">I", g.h[side][k]) if isinstance(k, int) else k for k in a), arena, ret=ret)
+                    for side, m in enumerate((mac, ours))]
+            if x is None: first = first or f"ROM: {mac.bad}"; continue
+            ran += 1
+            see = lambda q, side: (q["sp"], q["out"][:1] if ret else b"", q["arena"][:32]) + (tuple(g.bytes_of(side, i) for i in (A, B, C)) if uses else ())
+            if y is None or see(x, 0) != see(y, 1):
+                bad += 1
+                first = first or (f"args {[k.hex() if isinstance(k, bytes) else 'ABC'[k] for k in a]} arena {arena.hex()} " +
+                                  (f"A {before[0]} B {before[1]} " if uses else "") +
+                                  f"ROM {[v.hex() if isinstance(v, bytes) else v for v in see(x, 0)[:3] + see(x, 0)[3:][::2 if 'C' in 'ABC' and C in a else 1][-1 if C in a else 0:][:1]]} "
+                                  f"ours {'not done' if y is None else [v.hex() if isinstance(v, bytes) else v for v in see(y, 1)[:3] + see(y, 1)[3:][-1 if C in a else 0:][:1]]}")
+        failed += bool(bad or not ran)
+        print(f"{name:14} {ran - bad}/{ran}" + (f"  {first[:900]}" if bad or not ran else ""))
+    return failed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("rom")
@@ -313,6 +418,7 @@ def main():
                                 f"  [stack {k.get('stack', b'').hex()} arena {k.get('arena', b'')[:26].hex()} d0 {k.get('d0', 0):x} env {e or 0:x}]"
             failed += bool(bad or not ran)
             print(f"{name:14} {ran - bad}/{ran}" + (f"  {first}" if first else ""))
+        failed += regions(mac, ours, random.Random(a.seed), a.n, a.only)
         if not a.only or "Elems" in a.only: elementary(mac, ours, random.Random(a.seed), a.n)
     return failed > 0
 

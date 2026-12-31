@@ -18,6 +18,7 @@ add_library(macrecomp STATIC
     runtime/ltoudp.c        # LocalTalk over UDP
     runtime/toolutil.c      # fixed point, strings, dates, colour conversion
     runtime/sane.c          # FP68K and Elems68K
+    runtime/region.c        # regions, rectangles, points
 )
 target_compile_definitions(macrecomp PRIVATE MACRECOMP_NO_TRAP_STUB)
 target_include_directories(macrecomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -53,7 +54,7 @@ option(MACRECOMP_EXAMPLES "Build example harnesses" OFF)
 if(MACRECOMP_EXAMPLES)
     add_executable(hal_selftest examples/hal_selftest.c
         runtime/quickdraw.c runtime/toolbox.c runtime/dialog.c runtime/textedit.c
-        runtime/files.c runtime/m68k.c runtime/toolutil.c runtime/sane.c)
+        runtime/files.c runtime/m68k.c runtime/toolutil.c runtime/sane.c runtime/region.c)
     target_compile_definitions(hal_selftest PRIVATE MACRECOMP_NO_TRAP_STUB)
     target_include_directories(hal_selftest PRIVATE include)
     if(NOT MSVC)

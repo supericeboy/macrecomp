@@ -6,6 +6,7 @@
  * implemented; the rest log once so the boot trace is legible. */
 #include "macrecomp/m68k.h"
 #include "macrecomp/toolbox.h"
+#include "macrecomp/region.h"
 #include "macrecomp/toolutil.h"
 #include <time.h>
 #include <stdio.h>
@@ -695,6 +696,7 @@ void m68k_trap(uint16_t raw){
         static long p=0; if(++p%iv==0) plat_present(); } }
     if(mr_trap_hook && mr_trap_hook(raw, w)) return;
     if(tu_trap(raw)) return;                      /* only computes: toolutil.c, sane.c */
+    if(rg_trap(raw)) return;                      /* regions and rectangles: region.c */
     switch(w){
     /* ---- init (mostly no-ops for us) ---- */
     /* InitGraf(globalsPtr). The argument points at the LAST field of QDGlobals
@@ -1626,39 +1628,6 @@ void m68k_trap(uint16_t raw){
 
 
     /* ---- QuickDraw regions (bounding-box model; see rgn_* above) ---- */
-    case 0xA8D8: /*NewRgn*/ ret32(rgn_alloc()); break;
-    case 0xA8D9: /*DisposeRgn*/ (void)pop32(); break;
-    case 0xA8DC: /*CopyRgn*/ { uint32_t d=pop32(),s2=pop32(); Rect r=rgn_get(s2); rgn_put(d,&r); } break;
-    case 0xA8DD: /*SetEmptyRgn*/ { uint32_t h=pop32(); Rect z={0,0,0,0}; rgn_put(h,&z); } break;
-    case 0xA8DE: /*SetRectRgn*/ { int16_t b=pop16(),rt=pop16(),t=pop16(),l=pop16(); uint32_t h=pop32();
-        Rect r; rect_set(&r,l,t,rt,b); rgn_put(h,&r); } break;
-    case 0xA8DF: /*RectRgn*/ { uint32_t rp=pop32(),h=pop32(); Rect r=rd_rect(rp); rgn_put(h,&r); } break;
-    case 0xA8E0: /*OffsetRgn*/ { int16_t dv=pop16(),dh=pop16(); uint32_t h=pop32();
-        Rect r=rgn_get(h); rect_offset(&r,dh,dv); rgn_put(h,&r); } break;
-    case 0xA8E1: /*InsetRgn*/ { int16_t dv=pop16(),dh=pop16(); uint32_t h=pop32();
-        Rect r=rgn_get(h); rect_inset(&r,dh,dv); rgn_put(h,&r); } break;
-    case 0xA8E4: /*SectRgn*/ { uint32_t d=pop32(),b=pop32(),a=pop32();
-        Rect ra=rgn_get(a),rb=rgn_get(b),o; if(!rect_sect(&ra,&rb,&o)) rect_set(&o,0,0,0,0);
-        rgn_put(d,&o); } break;
-    case 0xA8E5: /*UnionRgn*/ { uint32_t d=pop32(),b=pop32(),a=pop32();
-        Rect ra=rgn_get(a),rb=rgn_get(b),o; int ea=rect_empty(&ra),eb=rect_empty(&rb);
-        if(ea&&eb) rect_set(&o,0,0,0,0); else if(ea) o=rb; else if(eb) o=ra;
-        else rect_union(&ra,&rb,&o);
-        rgn_put(d,&o); } break;
-    case 0xA8E6: /*DiffRgn*/ { uint32_t d=pop32(),b=pop32(),a=pop32();
-        Rect ra=rgn_get(a),rb=rgn_get(b),o;
-        /* only a full cover is exact in the bbox model; otherwise keep a */
-        if(rect_covers(&rb,&ra)) rect_set(&o,0,0,0,0); else o=ra;
-        rgn_put(d,&o); } break;
-    case 0xA8E7: /*XOrRgn*/ { uint32_t d=pop32(),b=pop32(),a=pop32();
-        Rect ra=rgn_get(a),rb=rgn_get(b),o; rect_union(&ra,&rb,&o); rgn_put(d,&o); } break;
-    case 0xA8E2: /*EmptyRgn*/ { Rect r=rgn_get(pop32()); retbool(rect_empty(&r)); } break;
-    case 0xA8E3: /*EqualRgn*/ { uint32_t b=pop32(),a=pop32(); Rect ra=rgn_get(a),rb=rgn_get(b);
-        retbool(ra.top==rb.top&&ra.left==rb.left&&ra.bottom==rb.bottom&&ra.right==rb.right); } break;
-    case 0xA8E8: /*PtInRgn*/ { uint32_t h=pop32(),pt=pop32(); int ph,pv; pt_unpack(pt,&ph,&pv);
-        Rect r=rgn_get(h); retbool(pt_in_rect(ph,pv,&r)); } break;
-    case 0xA8E9: /*RectInRgn*/ { uint32_t h=pop32(),rp=pop32();
-        Rect a=rd_rect(rp),b=rgn_get(h),o; retbool(rect_sect(&a,&b,&o)); } break;
     case 0xA8D2: /*FrameRgn*/ { Rect r=rgn_get(pop32()); qd_frame_rect(&r); } break;
     case 0xA8D3: /*PaintRgn*/ { Rect r=rgn_get(pop32()); qd_paint_rect(&r); } break;
     case 0xA8D4: /*EraseRgn*/ { Rect r=rgn_get(pop32()); qd_erase_rect(&r); } break;
@@ -2000,6 +1969,17 @@ void m68k_trap(uint16_t raw){
 uint32_t mr_res_get(uint32_t type, int id){ return res_get(type, id); }
 uint32_t mr_new_handle(uint32_t n){ uint32_t p=heap_alloc(n?n:4), h=heap_alloc(4); if(!p||!h) return 0; m68k_w32(h,p); hsz_set(h,n); return h; }
 uint32_t mr_handle_size(uint32_t h){ return hsz_get(h); }
+/* For region.c. The bump heap never frees, so a region keeps the room it once had and
+ * grows by doubling. */
+uint32_t mr_handle_new(uint32_t n){ return mr_new_handle(n); }
+int mr_handle_resize(uint32_t h, uint32_t n){
+    uint32_t have=hsz_get(h), room=16, p;
+    if(!h) return 0;
+    if(n<=have && m68k_r32(h)) return 1;
+    while(room<n) room*=2;
+    p=heap_alloc(room); if(!p) return 0;
+    m68k_w32(h,p); hsz_set(h,room); return 1; }
+void mr_handle_dispose(uint32_t h){ (void)h; }
 uint32_t mr_heap_used(void){ return heap_ptr - 0x00800000u; }
 void mr_set_handle(uint32_t h, const uint8_t *data, uint32_t n){
     uint32_t p=heap_alloc(n?n:4); if(!h||!p) return;

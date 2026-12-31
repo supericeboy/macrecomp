@@ -297,6 +297,26 @@ static int covers(const Shape *s, int top, int left, int bottom, int right)
     return 0;
 }
 
+/* In place, so an empty region keeps what its box says. */
+void rg_offset(uint32_t h, int dh, int dv)
+{
+    uint32_t at = m68k_r32(h);
+    const uint32_t end = at + m68k_r16(at);
+    for (uint32_t k = 2; k < 10; k += 2) m68k_w16(at + k, (uint32_t)(rd(at + k) + (k & 2 ? dv : dh)) & 0xFFFF);
+    for (at += 10; at < end && rd(at) != END; at += 2) {
+        m68k_w16(at, (uint32_t)(rd(at) + dv) & 0xFFFF);
+        for (at += 2; at < end && rd(at) != END; at += 2) m68k_w16(at, (uint32_t)(rd(at) + dh) & 0xFFFF);
+    }
+}
+
+void rg_copy(uint32_t from, uint32_t to)
+{
+    const uint32_t size = m68k_r16(m68k_r32(from));
+    if (from == to || !mr_handle_resize(to, size)) return;
+    const uint32_t a = m68k_r32(from), b = m68k_r32(to);
+    for (uint32_t i = 0; i < size; i += 2) m68k_w16(b + i, m68k_r16(a + i));
+}
+
 static int region_trap(uint16_t w)
 {
     switch (w) {
@@ -309,7 +329,7 @@ static int region_trap(uint16_t w)
     case 0xA8D9: mr_handle_dispose(pop32()); return 1;          /* DisposeRgn */
     case 0xA8DC: {                                              /* CopyRgn */
         const uint32_t to = pop32(), from = pop32();
-        if (to != from) { shape_read(&A, from); shape_write(&A, to); }
+        rg_copy(from, to);
         return 1;
     }
     case 0xA8DD: set_rect(pop32(), 0, 0, 0, 0); return 1;       /* SetEmptyRgn */
@@ -325,13 +345,7 @@ static int region_trap(uint16_t w)
     }
     case 0xA8E0: {                                              /* OffsetRgn */
         const int dv = pops(), dh = pops();
-        uint32_t at = m68k_r32(pop32());
-        const uint32_t end = at + m68k_r16(at);
-        for (uint32_t k = 2; k < 10; k += 2) m68k_w16(at + k, (uint32_t)(rd(at + k) + (k & 2 ? dv : dh)) & 0xFFFF);
-        for (at += 10; at < end && rd(at) != END; at += 2) {
-            m68k_w16(at, (uint32_t)(rd(at) + dv) & 0xFFFF);
-            for (at += 2; at < end && rd(at) != END; at += 2) m68k_w16(at, (uint32_t)(rd(at) + dh) & 0xFFFF);
-        }
+        rg_offset(pop32(), dh, dv);
         return 1;
     }
     case 0xA8E1: { const int dv = pops(), dh = pops(); inset(pop32(), dh, dv); return 1; }

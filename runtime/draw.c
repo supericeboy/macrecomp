@@ -418,13 +418,162 @@ static int shape_trap(uint16_t w)
     return 1;
 }
 
+/* ---- the port's own state ---- */
+static uint32_t bounds_at(uint32_t port) { return in_colour(port) ? m68k_r32(m68k_r32(port + PORT_BITS)) + 6 : port + PORT_BITS + 6; }
+
+static void offset_rect(uint32_t at, int dh, int dv)
+{
+    wr(at, rd(at) + dv); wr(at + 2, rd(at + 2) + dh);
+    wr(at + 4, rd(at + 4) + dv); wr(at + 6, rd(at + 6) + dh);
+}
+
+/* Patterns of 8 by 8 bits; a port that has one in colours at present is left to the host. */
+static int set_pattern(uint32_t port, uint32_t field, uint32_t from)
+{
+    const uint32_t to = pattern_at(port, field, field);
+    if (!to) return 0;
+    for (uint32_t i = 0; i < 8; i++) m68k_w8(to + i, m68k_r8(from + i));
+    return 1;
+}
+
+static int state_trap(uint16_t w)
+{
+    if (w == 0xA873) { m68k_w32(m68k_r32(M.a[5]), pop32()); return 1; }             /* SetPort */
+    if (w == 0xA874) { const uint32_t to = pop32(); m68k_w32(to, the_port()); return 1; }   /* GetPort */
+
+    const uint32_t port = the_port();
+    if (m68k_r32(port + PIC_SAVE)) return 0;
+    switch (w) {
+    case 0xA870: case 0xA871: {                                 /* LocalToGlobal, GlobalToLocal */
+        const uint32_t at = pop32(), b = bounds_at(port);
+        const int sign = w == 0xA870 ? -1 : 1;
+        wr(at, rd(at) + sign * rd(b)); wr(at + 2, rd(at + 2) + sign * rd(b + 2));
+        return 1;
+    }
+    case 0xA876: {                                              /* PortSize(width, height) */
+        const int h = pops(), width = pops();
+        wr(port + PORT_RECT + 4, rd(port + PORT_RECT) + h); wr(port + PORT_RECT + 6, rd(port + PORT_RECT + 2) + width);
+        return 1;
+    }
+    case 0xA877: {                                              /* MovePortTo(left, top), from the bitmap's corner */
+        const uint32_t b = bounds_at(port);
+        const int v = pops(), h = pops();
+        offset_rect(b, rd(port + PORT_RECT + 2) - h - rd(b + 2), rd(port + PORT_RECT) - v - rd(b));
+        return 1;
+    }
+    case 0xA878: {                                              /* SetOrigin(h, v) */
+        const int v = pops(), h = pops(), dv = (int16_t)(v - rd(port + PORT_RECT)), dh = (int16_t)(h - rd(port + PORT_RECT + 2));
+        if (!dv && !dh) return 1;
+        offset_rect(bounds_at(port), dh, dv);
+        offset_rect(port + PORT_RECT, dh, dv);
+        rg_offset(m68k_r32(port + VIS_RGN), dh, dv);
+        return 1;
+    }
+    case 0xA879: rg_copy(pop32(), m68k_r32(port + CLIP_RGN)); return 1;         /* SetClip */
+    case 0xA87A: rg_copy(m68k_r32(port + CLIP_RGN), pop32()); return 1;         /* GetClip */
+    case 0xA87B: {                                              /* ClipRect */
+        const uint32_t r = pop32();
+        shape_rect(&S, rd(r), rd(r + 2), rd(r + 4), rd(r + 6));
+        shape_write(&S, m68k_r32(port + CLIP_RGN));
+        return 1;
+    }
+    case 0xA893: m68k_w32(port + PN_LOC, pop32()); return 1;    /* MoveTo */
+    case 0xA894: {                                              /* Move */
+        const int v = pops(), h = pops();
+        wr(port + PN_LOC, rd(port + PN_LOC) + v); wr(port + PN_LOC + 2, rd(port + PN_LOC + 2) + h);
+        return 1;
+    }
+    case 0xA896: wr(port + PN_VIS, rd(port + PN_VIS) - 1); return 1;                /* HidePen */
+    case 0xA897: wr(port + PN_VIS, rd(port + PN_VIS) + 1); return 1;                /* ShowPen */
+    case 0xA89A: m68k_w32(pop32(), m68k_r32(port + PN_LOC)); return 1;              /* GetPen */
+    case 0xA89B: m68k_w32(port + PN_SIZE, pop32()); return 1;   /* PenSize */
+    case 0xA89C: m68k_w16(port + PN_MODE, pop16()); return 1;   /* PenMode */
+    case 0xA898: {                                              /* GetPenState */
+        const uint32_t from = pattern_at(port, PN_PAT, PN_PAT);
+        if (!from) return 0;
+        const uint32_t to = pop32();
+        for (uint32_t i = 0; i < 10; i += 2) m68k_w16(to + i, m68k_r16(port + PN_LOC + i));
+        for (uint32_t i = 0; i < 8; i++) m68k_w8(to + 10 + i, m68k_r8(from + i));
+        return 1;
+    }
+    case 0xA899: {                                              /* SetPenState */
+        const uint32_t from = m68k_r32(SP);
+        if ((in_colour(port) && rd(from + 8) < 0) || !set_pattern(port, PN_PAT, from + 10)) return 0;    /* a pattern in colours */
+        SP += 4;
+        for (uint32_t i = 0; i < 10; i += 2) m68k_w16(port + PN_LOC + i, m68k_r16(from + i));
+        return 1;
+    }
+    case 0xA89D: case 0xA87C:                                   /* PenPat, BackPat */
+        if (!set_pattern(port, w == 0xA89D ? PN_PAT : BK_PAT, m68k_r32(SP))) return 0;
+        SP += 4;
+        return 1;
+    case 0xA89E: {                                              /* PenNormal */
+        const uint32_t to = pattern_at(port, PN_PAT, PN_PAT);
+        if (!to) return 0;
+        for (uint32_t i = 0; i < 8; i++) m68k_w8(to + i, 0xFF);
+        m68k_w32(port + PN_SIZE, 0x00010001);
+        m68k_w16(port + PN_MODE, 8);
+        return 1;
+    }
+    case 0xA887: m68k_w16(port + 68, pop16()); return 1;        /* TextFont */
+    case 0xA888: m68k_w8(port + 70, pop16() & 0xFF); return 1;          /* TextFace, a byte */
+    case 0xA889: m68k_w16(port + 72, pop16()); return 1;        /* TextMode */
+    case 0xA88A: m68k_w16(port + 74, pop16()); return 1;        /* TextSize */
+    case 0xA88E: m68k_w32(port + 76, pop32()); return 1;        /* SpaceExtra */
+    default: return 0;
+    }
+}
+
+/* ---- polygons ---- */
+static int poly_trap(uint16_t w)
+{
+    const uint32_t port = the_port();
+    if (w == 0xA8CB) {                                          /* OpenPoly */
+        const uint32_t h = mr_handle_new(10);
+        if (h) {
+            const uint32_t at = m68k_r32(h);
+            m68k_w16(at, 10);
+            for (uint32_t i = 2; i < 10; i += 2) m68k_w16(at + i, 0);
+            m68k_w32(port + POLY_SAVE, h);
+            wr(port + PN_VIS, rd(port + PN_VIS) - 1);
+        }
+        m68k_w32(SP, h);
+        return 1;
+    }
+    if (w == 0xA8CC) {                                          /* ClosePoly: works out the box */
+        const uint32_t h = m68k_r32(port + POLY_SAVE);
+        if (!h) return 1;
+        const uint32_t at = m68k_r32(h), end = at + m68k_r16(at);
+        int box[4] = { 0x7FFF, 0x7FFF, -0x8000, -0x8000 };
+        for (uint32_t p = at + 10; p < end; p += 4) {
+            const int v = rd(p), x = rd(p + 2);
+            if (v < box[0]) box[0] = v;
+            if (x < box[1]) box[1] = x;
+            if (v > box[2]) box[2] = v;
+            if (x > box[3]) box[3] = x;
+        }
+        for (uint32_t i = 0; i < 4 && at + 10 < end; i++) wr(at + 2 + 2 * i, box[i]);
+        m68k_w32(port + POLY_SAVE, 0);
+        wr(port + PN_VIS, rd(port + PN_VIS) + 1);
+        return 1;
+    }
+    if (w == 0xA8CD) { mr_handle_dispose(pop32()); return 1; }  /* KillPoly */
+    if (w == 0xA8CE) {                                          /* OffsetPoly(poly, dh, dv) */
+        const int dv = pops(), dh = pops();
+        const uint32_t at = m68k_r32(pop32()), end = at + m68k_r16(at);
+        for (uint32_t p = at + 2; p < end; p += 4) { wr(p, rd(p) + dv); wr(p + 2, rd(p + 2) + dh); }
+        return 1;
+    }
+    return 0;
+}
+
 int dr_trap(uint16_t word)
 {
     const uint16_t w = word & ~0x0400;
     const uint32_t sp = SP, ret = m68k_r32(SP);
     if ((w & 0xFF00) != 0xA800) return 0;
     if (word & 0x0400) SP += 4;
-    if (!(w == 0xA891 || w == 0xA892 ? line_trap(w) : shape_trap(w))) { SP = sp; return 0; }
+    if (!(w == 0xA891 || w == 0xA892 ? line_trap(w) : shape_trap(w) || state_trap(w) || poly_trap(w))) { SP = sp; return 0; }
     if (word & 0x0400) { SP -= 4; m68k_w32(SP, ret); }
     return 1;
 }

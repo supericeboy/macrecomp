@@ -142,7 +142,8 @@ class Ours:
                     "void mr_watch_hit(uint32_t a,uint32_t v){(void)a;(void)v;} void *state(void){ return &M; }\n"
                     # handles for region.c: 64 slots of 32 KB
                     "static int used; uint32_t mr_handle_new(uint32_t n){ (void)n; uint32_t h=0xD00000+4*used; m68k_w32(h,0xD01000+0x8000*(used++%64)); return h; }\n"
-                    "int mr_handle_resize(uint32_t h,uint32_t n){ return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; } uint32_t mr_handle_size(uint32_t h){ (void)h; return 8; }\n")
+                    "int mr_handle_resize(uint32_t h,uint32_t n){ if (h && h<0xD00000) { uint32_t to=0xD01000+0x8000*(used++%64), at=m68k_r32(h);"
+                    "    for (uint32_t i=0;i<n;i+=2) m68k_w16(to+i,m68k_r16(at+i)); m68k_w32(h,to); } return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; } uint32_t mr_handle_size(uint32_t h){ (void)h; return 8; }\n")
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", "-I" + ROOT + "/include", src,
                         ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
@@ -461,11 +462,19 @@ class Drawing:
             fill = b"" if self.port == self.OLD or not fills else peek(follow(follow(follow(self.port + 62)) + 6), 8)
             bits = bytearray(peek(self.BITS - 256, size + 512))
             if self.depth == 16: bits[256:256 + size:2] = bytes(v & 0x7F for v in bits[256:256 + size:2])        # the top bit has no meaning
-            out.append((q["sp"], peek(self.port, 108), fill, bytes(bits)))
+            region = lambda h: peek(follow(h), struct.unpack(">H", peek(follow(h), 2))[0])
+            def pat(k):
+                if self.port == self.OLD: return peek(self.port + k, 8)
+                data = follow(self.port + k)
+                for step in (0, 6, 0): data = follow(data + step) if data else 0
+                return peek(data, 8) if data else b""       # purged
+            state = q["arena"][:64], peek(follow(self.mac.a5), 4), peek(follow(follow(self.COLOUR + 2)), 42), pat(32), pat(58), *[region(struct.unpack(">I", peek(h, 4))[0]) for h in (self.port + 24, self.port + 28)], region(self.b)
+            out.append((q["sp"], peek(self.port, 108), fill, bytes(bits), state))
         return out
 
     def differ(self, x, y):
         if x[:3] != y[:3]: return "state " + (f"sp {x[0]}/{y[0]} fill pattern {x[2].hex()}/{y[2].hex()} port " + " ".join(f"{i}:{a:02x}/{b:02x}" for i, (a, b) in enumerate(zip(x[1], y[1])) if a != b))
+        if x[4] != y[4]: return "state " + " ".join(f"{n}: {a.hex()}/{b.hex()}" for n, a, b in zip(("arena", "thePort", "map", "bkPat", "pnPat", "vis", "clip", "region"), x[4], y[4]) if a != b)
         at = [i - 256 for i, (a, b) in enumerate(zip(x[3], y[3])) if a != b]
         i = at[0]
         return f"{len(at)} bytes, first at row {i // self.row} byte {i % self.row}: ROM {x[3][i + 256]:02x} ours {y[3][i + 256]:02x}"
@@ -509,6 +518,42 @@ def drawing(mac, ours, r, n, only):
     return failed
 
 
+def port_state(mac, ours, r, n, only):
+    arena, word = (lambda: P(">I", ARENA)), lambda: P(">h", r.randrange(-200, 200))
+    names = {       # trap, the arguments, what is where they point
+        "SetPort": (0xA873, lambda d: P(">I", r.choice((d.OLD, d.COLOUR)))), "GetPort": (0xA874, lambda d: arena()), "LocalToGlobal": (0xA870, lambda d: arena()),
+        "GlobalToLocal": (0xA871, lambda d: arena()), "PortSize": (0xA876, lambda d: word() + word()), "MovePortTo": (0xA877, lambda d: word() + word()),
+        "SetOrigin": (0xA878, lambda d: word() + word()), "SetClip": (0xA879, lambda d: P(">I", d.b)), "GetClip": (0xA87A, lambda d: P(">I", d.b)), "ClipRect": (0xA87B, lambda d: arena()),
+        "MoveTo": (0xA893, lambda d: word() + word()), "Move": (0xA894, lambda d: word() + word()), "HidePen": (0xA896, lambda d: b""), "ShowPen": (0xA897, lambda d: b""),
+        "GetPen": (0xA89A, lambda d: arena()), "PenSize": (0xA89B, lambda d: word() + word()), "PenMode": (0xA89C, lambda d: word()), "GetPenState": (0xA898, lambda d: arena()),
+        "SetPenState": (0xA899, lambda d: arena()), "PenPat": (0xA89D, lambda d: arena()), "BackPat": (0xA87C, lambda d: arena()), "PenNormal": (0xA89E, lambda d: b""),
+        "TextFont": (0xA887, lambda d: word()), "TextFace": (0xA888, lambda d: r.randbytes(2)), "TextMode": (0xA889, lambda d: word()), "TextSize": (0xA88A, lambda d: word()),
+        "SpaceExtra": (0xA88E, lambda d: word() + word()),
+    }
+    if only and not set(only) & set(names): return 0
+    d, failed = Drawing(mac, ours), 0
+    for name, (w, args) in names.items():
+        if only and name not in only: continue
+        bad = ran = 0
+        first = ""
+        for _ in range(n):
+            d.setup(r)
+            d.ragged(r, d.b, 60)
+            b, q, t, l = box(r, 60)
+            what = args(d)
+            points = P(">hhhh", t, l, b, q) + r.randbytes(20)
+            if name == "SetPenState": points = r.randbytes(8) + P(">h", r.randrange(8, 16)) + r.randbytes(8)
+            x, y = d.both(w, what, points)
+            if x is None: first = first or f"ROM: {mac.bad}"; continue
+            ran += 1
+            if y is None or x != y:
+                bad += 1
+                first = first or f"{'old' if d.port == d.OLD else 'colour'} args {what.hex()}: " + ("not done" if y is None else d.differ(x, y))
+        failed += bool(bad or not ran)
+        print(f"{name:16} {ran - bad}/{ran}" + (f"  {first[:600]}" if bad or not ran else ""))
+    return failed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("rom")
@@ -546,6 +591,7 @@ def main():
             failed += bool(bad or not ran)
             print(f"{name:14} {ran - bad}/{ran}" + (f"  {first}" if first else ""))
         failed += regions(mac, ours, random.Random(a.seed), a.n, a.only)
+        failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += drawing(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only)
         if not a.only or "Elems" in a.only: elementary(mac, ours, random.Random(a.seed), a.n)
     return failed > 0

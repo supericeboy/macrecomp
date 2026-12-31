@@ -47,6 +47,9 @@ typedef struct { const Shape *s; int next, n; int16_t on[2048]; } Walk;
 void walk_start(Walk *w, const Shape *s);
 int  walk_to(Walk *w, int y);       /* rows must ascend; returns where the columns change next */
 
+void rg_offset(uint32_t handle, int dh, int dv);
+void rg_copy(uint32_t from, uint32_t to);               /* handles */
+
 int rg_trap(uint16_t word);         /* carries out a region or rectangle call, or returns 0 */
 
 #ifdef __cplusplus

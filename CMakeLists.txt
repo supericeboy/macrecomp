@@ -14,6 +14,8 @@ add_library(macrecomp STATIC
     runtime/files.c         # File Manager over the title's own media
     runtime/toolbox.c       # A-trap dispatch (Pascal/register conventions)
     runtime/platform_sdl.c  # SDL2 window, present, input
+    runtime/appletalk.c     # .MPP and .ATP drivers: DDP, NBP, ATP requests
+    runtime/ltoudp.c        # LocalTalk over UDP
 )
 target_compile_definitions(macrecomp PRIVATE MACRECOMP_NO_TRAP_STUB)
 target_include_directories(macrecomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -41,6 +43,9 @@ endif()
 if(NOT MSVC)
     target_link_libraries(macrecomp PUBLIC m)
 endif()
+if(WIN32)
+    target_link_libraries(macrecomp PUBLIC ws2_32)
+endif()
 
 option(MACRECOMP_EXAMPLES "Build example harnesses" OFF)
 if(MACRECOMP_EXAMPLES)
@@ -58,7 +63,16 @@ if(MACRECOMP_EXAMPLES)
     target_compile_definitions(entry_dispatch_test PRIVATE MACRECOMP_NO_TRAP_STUB)
     target_include_directories(entry_dispatch_test PRIVATE include)
 
+    if(UNIX)
+        add_executable(appletalk_test examples/appletalk_test.c runtime/appletalk.c runtime/ltoudp.c runtime/m68k.c)
+        target_compile_definitions(appletalk_test PRIVATE MACRECOMP_NO_TRAP_STUB)
+        target_include_directories(appletalk_test PRIVATE include)
+    endif()
+
     enable_testing()
     add_test(NAME hal_selftest COMMAND hal_selftest)
     add_test(NAME entry_dispatch COMMAND entry_dispatch_test)
+    if(UNIX)
+        add_test(NAME appletalk COMMAND appletalk_test)
+    endif()
 endif()

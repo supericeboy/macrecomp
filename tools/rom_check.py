@@ -268,7 +268,7 @@ def elementary(mac, ours, r, n):
             m, e = math.frexp(struct.unpack(">d", x)[0])
             x = P(">HQ", (m < 0) << 15 | 16382 + e, int(abs(m) * 2**64))
             k = dict(w=0xA9EC, stack=P(">HI", op, ARENA), arena=x)
-            a, b = mac.call(**k), ours.call(**k)
+            a, b = [run(q, k, 0) for q in (mac, ours)]      # not in the environment of the last case
             if not a or not b: worst = None; break
             v = [int.from_bytes(q["arena"][:10], "big") for q in (a, b)]
             worst = max(worst, abs((v[0] & (1 << 79) - 1) - (v[1] & (1 << 79) - 1)))

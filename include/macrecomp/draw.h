@@ -8,6 +8,7 @@
 #define MACRECOMP_DRAW_H
 
 #include <stdint.h>
+#include "macrecomp/region.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,6 +17,9 @@ extern "C" {
 /* Set by the host to be told what changed: the bitmap's base address, and a rectangle
  * counted from its top left corner. */
 extern void (*dr_drew)(uint32_t base, int top, int left, int bottom, int right);
+
+int  dr_ready(void);                                /* the current port is one this can draw in */
+void dr_paint(const Shape *s, int mode);            /* in it, in the fore colour; a source mode */
 
 int dr_trap(uint16_t word);         /* carries out a drawing call, or returns 0 */
 

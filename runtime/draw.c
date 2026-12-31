@@ -333,11 +333,15 @@ static void keep_fill(uint32_t port, const uint8_t pat[8])
     for (uint32_t i = 0; i < 8; i++) m68k_w8(to + i, pat[i]);
 }
 
+/* Text leaves the pen between pixels in a colour port; moving it puts it in the middle. */
+static void centre_pen(uint32_t port) { if (in_colour(port)) m68k_w16(port + 14, 0x8000); }
+
 static void line_to(uint32_t port, const Target *t, const uint8_t pat[8], int mode, int v, int h)
 {
     const int v0 = rd(port + PN_LOC), h0 = rd(port + PN_LOC + 2);
     const uint32_t poly = m68k_r32(port + POLY_SAVE);
     wr(port + PN_LOC, v); wr(port + PN_LOC + 2, h);
+    centre_pen(port);
     if (poly) {
         uint32_t at = m68k_r32(poly);
         const uint32_t size = m68k_r16(at);
@@ -392,7 +396,7 @@ static int shape_trap(uint16_t w)
     const int ph = rd(port + PN_SIZE), pw = rd(port + PN_SIZE + 2);
     if (verb == FRAME && kind == POLY) {        /* leaves the pen at the last point */
         const uint32_t at = m68k_r32(what), n = (m68k_r16(at) - 10) / 4;
-        if (n) m68k_w32(port + PN_LOC, m68k_r32(at + 10));
+        if (n) { m68k_w32(port + PN_LOC, m68k_r32(at + 10)); centre_pen(port); }
         for (uint32_t i = 1; i < n; i++) line_to(port, &t, pat, mode, rd(at + 10 + 4 * i), rd(at + 12 + 4 * i));
         return 1;
     }
@@ -417,6 +421,21 @@ static int shape_trap(uint16_t w)
     }
     paint(&t, port, &S, pat, mode);
     return 1;
+}
+
+/* ---- for text.c ---- */
+int dr_ready(void)
+{
+    const uint32_t port = the_port();
+    Target t;
+    return !recording(port) && !m68k_r32(port + GRAF_PROCS) && target(&t, port);
+}
+
+void dr_paint(const Shape *s, int mode)
+{
+    const uint32_t port = the_port();
+    Target t;
+    if (rd(port + PN_VIS) >= 0 && target(&t, port)) paint(&t, port, s, black, mode);
 }
 
 /* ---- the port's own state ---- */
@@ -478,10 +497,11 @@ static int state_trap(uint16_t w)
         shape_write(&S, m68k_r32(port + CLIP_RGN));
         return 1;
     }
-    case 0xA893: m68k_w32(port + PN_LOC, pop32()); return 1;    /* MoveTo */
+    case 0xA893: m68k_w32(port + PN_LOC, pop32()); centre_pen(port); return 1;      /* MoveTo */
     case 0xA894: {                                              /* Move */
         const int v = pops(), h = pops();
         wr(port + PN_LOC, rd(port + PN_LOC) + v); wr(port + PN_LOC + 2, rd(port + PN_LOC + 2) + h);
+        centre_pen(port);
         return 1;
     }
     case 0xA896: wr(port + PN_VIS, rd(port + PN_VIS) - 1); return 1;                /* HidePen */

@@ -41,7 +41,7 @@ from unicorn import *
 from unicorn.m68k_const import *
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STOP, ARENA, STACK = 0xC3FFF0, 0xC20000, 0xC1F000
+STOP, ARENA, STACK = 0xC3FFF0, 0xC20000, 0        # the stack is the Mac's own (Mac.__init__)
 P = struct.pack
 
 
@@ -53,12 +53,24 @@ class Mac:
         s.mem=ctypes.create_string_buffer(s.ram0,0x1000000); p=ctypes.addressof(s.mem); u.mem_map_ptr(0,0x1000000,UC_PROT_ALL,p)
         u.mem_map_ptr(0xFC000000,0x100000,UC_PROT_ALL,p+0xC00000)     # slot C, where STACK and ARENA are, in 32-bit form
         u.mem_map(0x40800000,0x100000); u.mem_write(0x40800000,rom); u.mem_map(0x50F00000,0x100000)
+        global STACK
+        STACK=struct.unpack('>I',s.ram0[0x908:0x90C])[0]-0x100          # CurStackBase
         s.bad=None
         def un(u,acc,a,n,v,_):                      # 24-bit Memory Manager: flags in the high byte of a pointer
-            if a>>24 in (0x20,0x40,0x60,0x80,0xA0,0xC0,0xE0) and a>>20!=0x408: u.mem_map_ptr(a&0xFF000000,0x1000000,UC_PROT_ALL,p); return True
+            if a>>24 in (0x20,0x40,0x60,0x80,0xA0,0xC0,0xE0) and a>>20!=0x408: u.mem_map_ptr(a&0xFF000000,0x800000 if a>>24==0x40 else 0x1000000,UC_PROT_ALL,p); return True
             s.bad=f'access {a:x} at {u.reg_read(UC_M68K_REG_PC):x}'; return False
         def intr(u,n,_):
             pc=u.reg_read(UC_M68K_REG_PC); sp=u.reg_read(UC_M68K_REG_A7); op=bytes(u.mem_read(pc,4))
+            if n==4 and op[0]==0x4C and op[1]>>3==8 and (op[2]<<8|op[3])&0x0400:         # div?.l Dn,Dr:Dq, 64 bits by 32
+                w=op[2]<<8|op[3]; D=lambda i: UC_M68K_REG_D0+i; q,h=w>>12&7,w&7; b=u.reg_read(D(op[1]&7))&0xFFFFFFFF
+                a=(u.reg_read(D(h))&0xFFFFFFFF)<<32|u.reg_read(D(q))&0xFFFFFFFF
+                if w&0x800: a-=(a>>63)<<64; b-=(b>>31)<<32
+                if b:
+                    k=abs(a)//abs(b)*(1 if (a<0)==(b<0) else -1); lo,hi=(-2**31,2**31) if w&0x800 else (0,2**32)
+                    sr=u.reg_read(UC_M68K_REG_SR)&~15
+                    if lo<=k<hi: u.reg_write(D(h),(a-k*b)&0xFFFFFFFF); u.reg_write(D(q),k&0xFFFFFFFF); sr|=(k<0)<<3|(k==0)<<2
+                    else: sr|=2
+                    u.reg_write(UC_M68K_REG_SR,sr); u.reg_write(UC_M68K_REG_PC,pc+4); return
             if n==4 and op[0]==0x4C and op[1]>>3 in (0,5) and (op[2]<<8|op[3])&0x0400:  # mul?.l <ea>,Dh:Dl -- Unicorn lacks it
                 w=op[2]<<8|op[3]; D=lambda i: UC_M68K_REG_D0+i; h,l,k=w&7,w>>12&7,op[1]&7
                 if op[1]>>3: a=int.from_bytes(u.mem_read(u.reg_read(UC_M68K_REG_A0+k)+int.from_bytes(u.mem_read(pc+4,2),'big',signed=True),4),'big'); pc+=2
@@ -128,6 +140,50 @@ def add_pack12(mac, system):
     mac.vec = lambda w: at if w == 0xA82E else others(w)
 
 
+class Fonts:
+    """Font resources in the ROM's heap, given to it in place of its Resource Manager's."""
+    def __init__(self, mac, folder, wanted):
+        import glob
+        import macresources
+        self.have = {}
+        for path in sorted(glob.glob(os.path.join(folder, "*.rsrc"))):
+            all_ = {(bytes(q.type), q.id): bytes(q.data) for q in macresources.parse_file(open(path, "rb").read())}
+            for (kind, fam), fond in [q for q in all_.items() if q[0][0] == b"FOND"]:
+                keep, n = [], struct.unpack(">h", fond[52:54])[0] + 1
+                for i in range(n):
+                    size, _, rid = struct.unpack(">3h", fond[54 + 6 * i:60 + 6 * i])
+                    if (fam, size) in wanted and (b"NFNT", rid) in all_:
+                        keep.append((b"NFNT", rid))
+                if not keep: continue
+                for k in [(kind, fam)] + keep: self.have[k] = self.load(mac, all_[k])
+        at = {mac.vec(w): w for w in (0xA9A0, 0xA9A2, 0xA9A4, 0xA9A6, 0xA9A7)}
+
+        def hook(u, a, n, _):
+            w = at.get(a)
+            if not w: return
+            sp = u.reg_read(UC_M68K_REG_A7)
+            back, args = struct.unpack(">I", u.mem_read(sp, 4))[0], sp + 4
+            if w == 0xA9A0:
+                rid, kind = struct.unpack(">h4s", u.mem_read(args, 6))
+                if kind not in (b"FOND", b"NFNT", b"FONT", b"sfnt"): return
+                h, args = self.have.get((kind, rid), 0), args + 6
+                u.mem_write(args, P(">I", h)); u.mem_write(0xA60, P(">h", 0 if h else -192))
+            else:
+                h = struct.unpack(">I", u.mem_read(args + (2 if w == 0xA9A7 else 0), 4))[0]
+                if h not in self.have.values(): return
+                args += 6 if w == 0xA9A7 else 4
+                if w in (0xA9A4, 0xA9A6): u.mem_write(args, bytes(2))
+                u.mem_write(0xA60, bytes(2))
+            u.reg_write(UC_M68K_REG_A7, args); u.reg_write(UC_M68K_REG_PC, back)
+        for a in at: mac.u.hook_add(UC_HOOK_CODE, hook, begin=a, end=a)
+        mac.call(0xA854, d0=12, ret=2)                      # FlushFonts: forget those of the running Mac
+
+    def load(self, mac, data):
+        h = mac.call(0xA122, d0=len(data))["a0"]
+        mac.u.mem_write(struct.unpack(">I", mac.u.mem_read(h, 4))[0] & 0xFFFFFF, data)
+        return h
+
+
 class State(ctypes.Structure):
     _fields_ = [("d", ctypes.c_uint32 * 8), ("a", ctypes.c_uint32 * 8), ("pc", ctypes.c_uint32), ("x", ctypes.c_int),
                 ("n", ctypes.c_int), ("z", ctypes.c_int), ("v", ctypes.c_int), ("c", ctypes.c_int),
@@ -150,11 +206,13 @@ class Ours:
             f.write('#include "macrecomp/m68k.h"\nM68K M; uint32_t g_watch_addr=MR_WATCH_OFF;\n'
                     "void mr_watch_hit(uint32_t a,uint32_t v){(void)a;(void)v;} void *state(void){ return &M; }\n"
                     # handles for region.c: 64 slots of 32 KB
+                    "static uint32_t fonts[256][3]; void add_font(int i,uint32_t t,int id,uint32_t h){ fonts[i][0]=t; fonts[i][1]=(uint32_t)id; fonts[i][2]=h; }\n"
+                    "uint32_t mr_resource(uint32_t t,int id){ for (int i=0;i<256;i++) if (fonts[i][0]==t && fonts[i][1]==(uint32_t)id) return fonts[i][2]; return 0; }\n"
                     "static int used; uint32_t mr_handle_new(uint32_t n){ (void)n; uint32_t h=0xD00000+4*used; m68k_w32(h,0xD01000+0x8000*(used++%64)); return h; }\n"
                     "int mr_handle_resize(uint32_t h,uint32_t n){ if (h && h<0xD00000) { uint32_t to=0xD01000+0x8000*(used++%64), at=m68k_r32(h);"
                     "    for (uint32_t i=0;i<n;i+=2) m68k_w16(to+i,m68k_r16(at+i)); m68k_w32(h,to); } return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; } uint32_t mr_handle_size(uint32_t h){ (void)h; return 8; }\n")
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", f'-DMACRECOMP_HOST="{host}"', "-I" + ROOT + "/include", src,
-                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", "-lm", "-o", lib], check=True)
+                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
         self.lib.state.restype = ctypes.POINTER(State)
         self.s, self.mac = self.lib.state().contents, mac
@@ -173,7 +231,7 @@ class Ours:
         for i in range(8): s.d[i], s.a[i] = 0xD0D0D000 + i, 0
         s.d[0], s.a[0], s.a[1], s.a[5], s.a[7] = d0 & 0xFFFFFFFF, a0, a1, self.mac.a5, sp
         s.x = s.n = s.z = s.v = s.c = 0
-        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w) and not self.lib.dr_trap(w) and not self.lib.cl_trap(w): return None
+        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w) and not self.lib.dr_trap(w) and not self.lib.cl_trap(w) and not self.lib.tx_trap(w): return None
         e = s.a[7]
         return dict(sp=e - sp, out=self.peek(e, max(0, STACK - e)), arena=self.peek(ARENA, 0x400), d0=s.d[0], a0=s.a[0],
                     ccr=s.x << 4 | s.n << 3 | s.z << 2 | s.v << 1 | s.c)
@@ -427,6 +485,7 @@ class Drawing:
     def setup(self, r):
         u, side = self.mac.u, self.SIDE
         ctypes.memmove(self.mac.mem, self.fresh, len(self.fresh))      # every case from the same state
+        self.mac.u.ctl_flush_tb()                       # QuickDraw makes code as it goes
         self.port = port = r.choice((self.COLOUR, self.COLOUR, self.OLD))
         self.depth = depth = r.choice((8, 8, 8, 1, 2, 4, 16, 32)) if port == self.COLOUR else 1
         self.row = row = side * depth // 8
@@ -437,6 +496,7 @@ class Drawing:
         if port == self.COLOUR:
             u.mem_write(self.map, P(">IH", self.BITS, 0x8000 | row) + bounds)
             u.mem_write(self.map + 30, P(">hhhh", 0 if depth < 16 else 16, depth, 1 if depth < 16 else 3, depth if depth < 16 else 5 if depth == 16 else 8))
+            u.mem_write(port + 14, P(">H", r.choice((0x8000, 0x8000, r.randrange(65536)))))
             u.mem_write(port + 80, P(">II", *[r.getrandbits(depth if depth < 16 else 15 if depth == 16 else 24) for _ in range(2)]))
             if depth <= 2 and u.mem_read(port + 80, 4) == u.mem_read(port + 84, 4):         # the ROM gets the last pixel of 32 bits wrong
                 u.mem_write(port + 84, P(">I", (1 << depth) - 1 - self.long(port + 80)))
@@ -649,12 +709,53 @@ def copying(mac, ours, r, n, only):
     return sum(good != ran for good, ran in tally.values())
 
 
+TEXT_FONTS = [(0, 12), (3, 9), (3, 10), (3, 12), (3, 24), (4, 9), (20, 10), (20, 12), (20, 18), (20, 24), (21, 14), (22, 12), (23, 12)]
+
+
+def texts(mac, ours, r, n, only, folder):
+    names = {"StringWidth": (0xA88C, 2), "CharWidth": (0xA88D, 2), "TextWidth": (0xA886, 2), "GetFontInfo": (0xA88B, 0), "DrawChar": (0xA883, 0), "DrawString": (0xA884, 0), "DrawText": (0xA885, 0)}
+    if not folder or (only and not set(only) & set(names)): return 0
+    fonts = Fonts(mac, folder, set(TEXT_FONTS))
+    for i, ((kind, rid), h) in enumerate(fonts.have.items()): ours.lib.add_font(i, struct.unpack(">I", kind)[0], rid, h)
+    d, failed = Drawing(mac, ours), 0
+    mac.call(0xA873, P(">I", d.COLOUR))
+    for family in (20, 21, 20):         # until the last family used is one of ours
+        mac.u.mem_write(d.COLOUR + 68, P(">4h", family, 0, 1, 12)); mac.call(0xA88D, bytes([0, 65]), ret=2)
+    d.fresh = bytes(mac.mem[:0x1000000])
+    for name, (w, ret) in names.items():
+        if only and name not in only: continue
+        tally, first = {}, {}
+        for _ in range(n):
+            d.setup(r)
+            font, size = r.choice(TEXT_FONTS)
+            face = r.choice((0, 0, 0, 1, 2, 4, 8, 16, 32, 64, r.randrange(128)))
+            space = r.choice((0, 0, 0, r.randrange(-2 << 16, 6 << 16)))
+            for a, b in ((68, P(">h", font)), (70, bytes([face])), (72, P(">h", r.choice((1, 1, 1, 0 if d.depth <= 8 else 1, 2, 3)))), (74, P(">h", size)), (76, P(">i", space))): mac.u.mem_write(d.port + a, b)
+            mac.u.mem_write(d.port + 48, P(">hh", d.origin[0] + r.randrange(-5, d.SIDE + 10), d.origin[1] + r.randrange(-20, d.SIDE)))
+            s = bytes(r.choice((r.randrange(32, 127), r.randrange(32, 127), r.randrange(128, 216), 32)) for _ in range(r.randrange(0, 14)))
+            if "Char" in name: args, arena = bytes([0, r.randrange(32, 216)]), b""
+            elif "String" in name: args, arena = P(">I", ARENA), bytes([len(s)]) + s
+            elif "Text" in name: k = r.randrange(3); args, arena = P(">hhI", len(s), k, ARENA), bytes(k) + s
+            else: args, arena = P(">I", ARENA), b""
+            a, b = d.both(w, args, arena, ret=ret)
+            k = "plain" if not face else {1: "bold", 2: "italic", 4: "underline", 8: "outline", 16: "shadow", 32: "condense", 64: "extend"}.get(face, "mixed")
+            t = tally.setdefault(k, [0, 0]); t[1] += 1
+            if a is not None and b is not None and a == b: t[0] += 1
+            else: first.setdefault(k, f"font {font} {size} face {face} depth {d.depth} {'old' if d.port == d.OLD else 'colour'} space {space} mode {struct.unpack('>h', mac.u.mem_read(d.port + 72, 2))[0]} {s!r}: " +
+                                   (f"ROM: {mac.bad}" if a is None else "not done" if b is None else d.differ(a, b)))
+        for k, (good, ran) in sorted(tally.items()):
+            failed += good != ran
+            print(f"{name + ' ' + k:24} {good}/{ran}" + (f"  {first[k][:420]}" if good != ran else ""))
+    return failed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("rom")
     ap.add_argument("ram")
     ap.add_argument("only", nargs="*")
     ap.add_argument("--system")
+    ap.add_argument("--fonts")
     ap.add_argument("-n", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
@@ -689,6 +790,7 @@ def main():
         failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += colours(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += copying(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
+        failed += texts(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only, a.fonts)
         failed += drawing(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only)
         if not a.only or "Elems" in a.only: elementary(mac, ours, random.Random(a.seed), a.n)
     return failed > 0

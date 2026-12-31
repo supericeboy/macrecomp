@@ -138,8 +138,11 @@ def manager(name):
 
 
 def implemented_traps(path):
-    """Trap words a C HAL dispatches, read from its `case 0xAxxx:` labels."""
-    src = open(path, encoding="utf-8", errors="replace").read()
+    """Trap words a C HAL dispatches, read from its `case 0xAxxx:` labels and
+    those of toolutil.c next to it."""
+    beside = os.path.join(os.path.dirname(path), "toolutil.c")
+    src = "".join(open(p, encoding="utf-8", errors="replace").read()
+                  for p in {path, beside} if os.path.exists(p))
     return {int(w, 16) for w in re.findall(r"case\s+0x([Aa][0-9A-Fa-f]{3})\s*:", src)}
 
 

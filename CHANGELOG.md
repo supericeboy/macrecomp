@@ -6,6 +6,15 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`runtime/toolutil.c` and `runtime/sane.c`: the Toolbox calls that only
+  compute.** Fixed-point arithmetic, `FP68K` and `Elems68K`, `CmpString`,
+  `UprString`, number and date conversion, `IUTimePString`, HSV colours and
+  `Random`, with the results of a real Mac's ROM. They need only guest memory, so
+  a host with its own Toolbox can use them. `tools/rom_check.py` compares them
+  with a ROM you supply, call by call.
+
 ### Fixed
 
 - **`find_entries.py` could not see a byte-indexed computed jump.** It read

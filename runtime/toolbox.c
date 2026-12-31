@@ -6,6 +6,7 @@
  * implemented; the rest log once so the boot trace is legible. */
 #include "macrecomp/m68k.h"
 #include "macrecomp/toolbox.h"
+#include "macrecomp/toolutil.h"
 #include <time.h>
 #include <stdio.h>
 #include <string.h>
@@ -432,7 +433,6 @@ static uint32_t make_dialog(uint32_t dstor, uint32_t ditl, const Rect *bounds){
     return d;
 }
 
-static uint32_t g_rand = 0x12345678u;    /* Random(): deterministic by design */
 
 /* ---- low-memory globals ----
  * Classic Mac code reads these addresses directly rather than through a trap,
@@ -694,6 +694,7 @@ void m68k_trap(uint16_t raw){
     { const char *mp=getenv("MRPRESENT"); if(mp){ int iv=atoi(mp); if(iv<=0)iv=300;
         static long p=0; if(++p%iv==0) plat_present(); } }
     if(mr_trap_hook && mr_trap_hook(raw, w)) return;
+    if(tu_trap(raw)) return;                      /* only computes: toolutil.c, sane.c */
     switch(w){
     /* ---- init (mostly no-ops for us) ---- */
     /* InitGraf(globalsPtr). The argument points at the LAST field of QDGlobals
@@ -709,6 +710,7 @@ void m68k_trap(uint16_t raw){
             gp, (int)(gp-M.a[5]), (int)(gp-122-M.a[5]));
         if(gp >= 128){
             m68k_w32(gp, 0);                      /* thePort: none yet */
+            m68k_w32(M.a[5], gp);                 /* how everyone finds the globals */
             bitmap_screen(gp - 122);              /* screenBits */
             /* white, black, gray, ltGray, dkGray -- 8 bytes each, walking down */
             static const uint8_t pats[5][8] = {
@@ -1781,14 +1783,6 @@ void m68k_trap(uint16_t raw){
     case 0xA85A: /*BitNot*/ { uint32_t a=pop32(); ret32(~a); } break;
     case 0xA85C: /*BitShift*/ { int16_t c=pop16(); uint32_t v=pop32();
         ret32(c>=0 ? (v<<(c&31)) : (v>>((-c)&31))); } break;
-    case 0xA868: /*FixMul*/ { int32_t b=(int32_t)pop32(), a=(int32_t)pop32();
-        ret32((uint32_t)(int32_t)(((int64_t)a*(int64_t)b)>>16)); } break;
-    case 0xA869: /*FixRatio*/ { int16_t den=(int16_t)pop16(), num=(int16_t)pop16();
-        ret32(den ? (uint32_t)(int32_t)(((int32_t)num<<16)/den) : 0x7FFFFFFFu); } break;
-    case 0xA86C: /*FixRound*/ { int32_t x=(int32_t)pop32();
-        ret16((uint16_t)(int16_t)((x + 0x8000) >> 16)); } break;
-    case 0xA861: /*Random*/ { g_rand = g_rand*1103515245u + 12345u;
-        ret16((uint16_t)(g_rand>>16)); } break;
     case 0xA88C: /*StringWidth*/ { uint32_t sp=pop32();
         ret16((uint16_t)qd_text_width(sp?(int)m68k_r8(sp):0)); } break;
     case 0xA886: /*TextWidth*/ { int16_t cnt=pop16(); (void)pop16(); (void)pop32();
@@ -1979,6 +1973,7 @@ void m68k_trap(uint16_t raw){
          * straight after the trap, and that is what it pops. */
         if(autopop){ SP -= 4; m68k_w32(SP, ret); }
     } break;
+    /* what sane.c leaves: decimal records, halts, the financial functions */
     case 0xA9EB: /*FP68K*/ case 0xA9EC: /*Elems68K*/ case 0xA9EE: /*DecStr68K*/
         (void)pop16(); break;
     case 0xA047: /*SetTrapAddress*/ M.d[0]=0; break;

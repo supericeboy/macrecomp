@@ -16,6 +16,8 @@ add_library(macrecomp STATIC
     runtime/platform_sdl.c  # SDL2 window, present, input
     runtime/appletalk.c     # .MPP and .ATP drivers: DDP, NBP, ATP requests
     runtime/ltoudp.c        # LocalTalk over UDP
+    runtime/toolutil.c      # fixed point, strings, dates, colour conversion
+    runtime/sane.c          # FP68K and Elems68K
 )
 target_compile_definitions(macrecomp PRIVATE MACRECOMP_NO_TRAP_STUB)
 target_include_directories(macrecomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -51,7 +53,7 @@ option(MACRECOMP_EXAMPLES "Build example harnesses" OFF)
 if(MACRECOMP_EXAMPLES)
     add_executable(hal_selftest examples/hal_selftest.c
         runtime/quickdraw.c runtime/toolbox.c runtime/dialog.c runtime/textedit.c
-        runtime/files.c runtime/m68k.c)
+        runtime/files.c runtime/m68k.c runtime/toolutil.c runtime/sane.c)
     target_compile_definitions(hal_selftest PRIVATE MACRECOMP_NO_TRAP_STUB)
     target_include_directories(hal_selftest PRIVATE include)
     if(NOT MSVC)
@@ -63,6 +65,13 @@ if(MACRECOMP_EXAMPLES)
     target_compile_definitions(entry_dispatch_test PRIVATE MACRECOMP_NO_TRAP_STUB)
     target_include_directories(entry_dispatch_test PRIVATE include)
 
+    add_executable(toolutil_test examples/toolutil_test.c runtime/toolutil.c runtime/sane.c runtime/m68k.c)
+    target_compile_definitions(toolutil_test PRIVATE MACRECOMP_NO_TRAP_STUB)
+    target_include_directories(toolutil_test PRIVATE include)
+    if(NOT MSVC)
+        target_link_libraries(toolutil_test m)
+    endif()
+
     if(UNIX)
         add_executable(appletalk_test examples/appletalk_test.c runtime/appletalk.c runtime/ltoudp.c runtime/m68k.c)
         target_compile_definitions(appletalk_test PRIVATE MACRECOMP_NO_TRAP_STUB)
@@ -72,6 +81,7 @@ if(MACRECOMP_EXAMPLES)
     enable_testing()
     add_test(NAME hal_selftest COMMAND hal_selftest)
     add_test(NAME entry_dispatch COMMAND entry_dispatch_test)
+    add_test(NAME toolutil COMMAND toolutil_test)
     if(UNIX)
         add_test(NAME appletalk COMMAND appletalk_test)
     endif()

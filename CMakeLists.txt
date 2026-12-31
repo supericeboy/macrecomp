@@ -19,7 +19,8 @@ add_library(macrecomp STATIC
     runtime/toolutil.c      # fixed point, strings, dates, colour conversion
     runtime/sane.c          # FP68K and Elems68K
     runtime/region.c        # regions, rectangles, points
-    runtime/draw.c          # lines and shapes in black and white or colour ports
+    runtime/draw.c          # lines and shapes in black and white or colour ports, CopyBits
+    runtime/colour.c        # colours to pixel values
 )
 target_compile_definitions(macrecomp PRIVATE MACRECOMP_NO_TRAP_STUB)
 target_include_directories(macrecomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -74,6 +75,10 @@ if(MACRECOMP_EXAMPLES)
         target_link_libraries(toolutil_test m)
     endif()
 
+    add_executable(draw_test examples/draw_test.c runtime/draw.c runtime/region.c runtime/colour.c)
+    target_compile_definitions(draw_test PRIVATE MACRECOMP_NO_TRAP_STUB)
+    target_include_directories(draw_test PRIVATE include)
+
     if(UNIX)
         add_executable(appletalk_test examples/appletalk_test.c runtime/appletalk.c runtime/ltoudp.c runtime/m68k.c)
         target_compile_definitions(appletalk_test PRIVATE MACRECOMP_NO_TRAP_STUB)
@@ -84,6 +89,7 @@ if(MACRECOMP_EXAMPLES)
     add_test(NAME hal_selftest COMMAND hal_selftest)
     add_test(NAME entry_dispatch COMMAND entry_dispatch_test)
     add_test(NAME toolutil COMMAND toolutil_test)
+    add_test(NAME draw COMMAND draw_test)
     if(UNIX)
         add_test(NAME appletalk COMMAND appletalk_test)
     endif()

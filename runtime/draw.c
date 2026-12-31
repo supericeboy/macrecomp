@@ -5,6 +5,7 @@
  * Quadra's ROM draws, and is compared with it pixel by pixel by tools/rom_check.py. */
 #include "macrecomp/draw.h"
 #include "macrecomp/region.h"
+#include "macrecomp/colour.h"
 #include "macrecomp/m68k.h"
 
 #include <stdlib.h>
@@ -567,13 +568,116 @@ static int poly_trap(uint16_t w)
     return 0;
 }
 
+/* ---- CopyBits ---- */
+typedef struct {
+    uint32_t base, row, table;                  /* table: 0 for a bitmap */
+    int depth, top, left, bottom, right;
+} Source;
+
+/* A BitMap, a PixMap, or the bits of a colour port, by the top of rowBytes. */
+static int source(Source *s, uint32_t at)
+{
+    const uint32_t kind = m68k_r16(at + 4) >> 14;
+    uint32_t map = kind == 3 ? m68k_r32(m68k_r32(at)) : kind == 2 ? at : 0;
+    if (kind == 1) return 0;
+    if (!map) map = screen_map(m68k_r32(at));
+    s->base = m68k_r32(at);
+    if (kind == 3) s->base = m68k_r32(map);
+    s->depth = map ? rd(map + 32) : 1;
+    s->table = map && s->depth <= 8 ? m68k_r32(m68k_r32(map + 42)) : 0;
+    s->row = m68k_r16((map ? map : at) + 4) & 0x3FFF;
+    if (kind) at = map;
+    s->top = rd(at + 6); s->left = rd(at + 8); s->bottom = rd(at + 10); s->right = rd(at + 12);
+    return s->depth == 1 || s->depth == 2 || s->depth == 4 || s->depth == 8;
+}
+
+static int is_colour(uint32_t at, uint32_t part) { return m68k_r16(at) == part && m68k_r16(at + 2) == part && m68k_r16(at + 4) == part; }
+
+static int copy_bits(void)
+{
+    const uint32_t port = the_port(), mask = m68k_r32(SP), dst_rect = m68k_r32(SP + 6), src_rect = m68k_r32(SP + 10);
+    const int mode = rd(SP + 4), top = rd(dst_rect), left = rd(dst_rect + 2), bottom = rd(dst_rect + 4), right = rd(dst_rect + 6);
+    const int stop = rd(src_rect), sleft = rd(src_rect + 2), w = right - left, h = bottom - top;
+    Source from, to;
+    uint32_t pixel[256];
+    if (recording(port) || m68k_r32(port + GRAF_PROCS) || mode < 0 || mode > 7 || !in_colour(port)) return 0;
+    if (!source(&from, m68k_r32(SP + 18)) || !source(&to, m68k_r32(SP + 14))) return 0;
+    if (rd(src_rect + 4) - stop != h || rd(src_rect + 6) - sleft != w) return 0;            /* to be scaled */
+    if (stop < from.top || sleft < from.left || stop + h > from.bottom || sleft + w > from.right) return 0;
+    if (from.table && from.depth == 1) return 0;
+    if (from.table && (mode == 4 || !to.table || !is_colour(port + 36, 0) || !is_colour(port + 42, 0xFFFF))) return 0;     /* tinted */
+    const uint32_t device = cl_device_table();
+    if (!device) return 0;
+
+    const int same = from.table && from.depth == to.depth && m68k_r32(from.table) == m68k_r32(device);
+    const uint32_t last = from.table ? m68k_r16(from.table + 6) : 0;
+    for (uint32_t i = 0; from.table && i < 1u << from.depth; i++)
+        pixel[i] = same ? i : cl_pixel(cl_read(from.table + 10 + 8 * (i <= last ? i : last)));
+
+    SP += 22;
+    if (w <= 0 || h <= 0) return 1;
+    shape_rect(&S, top, left, bottom, right);
+    shape_rect(&T, to.top, to.left, to.bottom, to.right);
+    shape_combine(&Clip, &S, &T, SECT);
+    if (mask) { shape_read(&T, mask); shape_combine(&S, &Clip, &T, SECT); shape_combine(&Clip, &S, &S, SECT); }
+    if (to.base == m68k_r32(m68k_r32(m68k_r32(port + PORT_BITS)))) {
+        if (rd(port + PN_VIS) < 0) return 1;
+        shape_read(&T, m68k_r32(port + VIS_RGN)); shape_combine(&S, &Clip, &T, SECT);
+        shape_read(&T, m68k_r32(port + CLIP_RGN)); shape_combine(&Clip, &S, &T, SECT);
+    }
+    if (shape_is_empty(&Clip)) return 1;
+
+    uint8_t *copy = malloc((size_t)w * (size_t)h);              /* the two may overlap */
+    if (!copy) return 1;
+    for (int y = 0; y < h; y++) {
+        const uint32_t line = from.base + (uint32_t)(stop + y - from.top) * from.row;
+        for (int x = 0; x < w; x++) copy[(size_t)y * (size_t)w + (size_t)x] = (uint8_t)get_pixel(line, from.depth, sleft + x - from.left);
+    }
+    const uint32_t all = (1u << to.depth) - 1, fore = m68k_r32(port + FG_COLOR), back = m68k_r32(port + BK_COLOR);
+    static Walk walk;
+    int box[4] = { 0x7FFF, 0x7FFF, -0x8000, -0x8000 };
+    walk_start(&walk, &Clip);
+    for (int y = Clip.row[0]; y != 0x7FFF;) {
+        const int next = walk_to(&walk, y);
+        for (; walk.n && y < next; y++) {
+            const uint32_t line = to.base + (uint32_t)(y - to.top) * to.row;
+            const uint8_t *row = copy + (size_t)(y - top) * (size_t)w;
+            for (int i = 0; i + 1 < walk.n; i += 2)
+                for (int at = walk.on[i]; at < walk.on[i + 1]; at++) {
+                    const int x = at - to.left;
+                    uint32_t v = row[at - left];
+                    if (from.table) {
+                        v = (mode & 4 ? ~pixel[v] : pixel[v]) & all;
+                        if (mode & 3) {
+                            const uint32_t old = get_pixel(line, to.depth, x);
+                            v = (mode & 3) == 1 ? old | v : (mode & 3) == 2 ? old ^ v : old & ~v;
+                        }
+                    } else {                                    /* bits are fore and back, as a pattern's */
+                        if (mode & 4) v ^= 1;
+                        if (!v && (mode & 3)) continue;
+                        v = (mode & 3) == 2 ? ~get_pixel(line, to.depth, x) : v && (mode & 3) != 3 ? fore : back;
+                    }
+                    put_pixel(line, to.depth, x, v);
+                }
+            if (y < box[0]) box[0] = y;
+            if (y + 1 > box[2]) box[2] = y + 1;
+            if (walk.on[0] < box[1]) box[1] = walk.on[0];
+            if (walk.on[walk.n - 1] > box[3]) box[3] = walk.on[walk.n - 1];
+        }
+        y = next;
+    }
+    free(copy);
+    if (dr_drew && box[0] < box[2]) dr_drew(to.base, box[0] - to.top, box[1] - to.left, box[2] - to.top, box[3] - to.left);
+    return 1;
+}
+
 int dr_trap(uint16_t word)
 {
     const uint16_t w = word & ~0x0400;
     const uint32_t sp = SP, ret = m68k_r32(SP);
     if ((w & 0xFF00) != 0xA800) return 0;
     if (word & 0x0400) SP += 4;
-    if (!(w == 0xA891 || w == 0xA892 ? line_trap(w) : shape_trap(w) || state_trap(w) || poly_trap(w))) { SP = sp; return 0; }
+    if (!(w == 0xA891 || w == 0xA892 ? line_trap(w) : w == 0xA8EC ? copy_bits() : shape_trap(w) || state_trap(w) || poly_trap(w))) { SP = sp; return 0; }
     if (word & 0x0400) { SP -= 4; m68k_w32(SP, ret); }
     return 1;
 }

@@ -137,6 +137,15 @@ class State(ctypes.Structure):
 class Ours:
     def __init__(self, tmp, mac):
         src, lib = os.path.join(tmp, "x.c"), os.path.join(tmp, "x.so")
+        host = os.path.join(tmp, "host.h")
+        with open(host, "w") as f:      # 24-bit addresses: the byte above holds a master pointer's flags
+            f.write("typedef void (*m68k_fn)(void);\n"
+                    "static inline uint32_t m68k_r8(uint32_t a){ return M.mem[a & 0xFFFFFF]; }\n"
+                    "static inline uint32_t m68k_r16(uint32_t a){ return m68k_r8(a)<<8 | m68k_r8(a+1); }\n"
+                    "static inline uint32_t m68k_r32(uint32_t a){ return m68k_r16(a)<<16 | m68k_r16(a+2); }\n"
+                    "static inline void m68k_w8(uint32_t a,uint32_t v){ M.mem[a & 0xFFFFFF]=(uint8_t)v; }\n"
+                    "static inline void m68k_w16(uint32_t a,uint32_t v){ m68k_w8(a,v>>8); m68k_w8(a+1,v); }\n"
+                    "static inline void m68k_w32(uint32_t a,uint32_t v){ m68k_w16(a,v>>16); m68k_w16(a+2,v); }\n")
         with open(src, "w") as f:
             f.write('#include "macrecomp/m68k.h"\nM68K M; uint32_t g_watch_addr=MR_WATCH_OFF;\n'
                     "void mr_watch_hit(uint32_t a,uint32_t v){(void)a;(void)v;} void *state(void){ return &M; }\n"
@@ -144,8 +153,8 @@ class Ours:
                     "static int used; uint32_t mr_handle_new(uint32_t n){ (void)n; uint32_t h=0xD00000+4*used; m68k_w32(h,0xD01000+0x8000*(used++%64)); return h; }\n"
                     "int mr_handle_resize(uint32_t h,uint32_t n){ if (h && h<0xD00000) { uint32_t to=0xD01000+0x8000*(used++%64), at=m68k_r32(h);"
                     "    for (uint32_t i=0;i<n;i+=2) m68k_w16(to+i,m68k_r16(at+i)); m68k_w32(h,to); } return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; } uint32_t mr_handle_size(uint32_t h){ (void)h; return 8; }\n")
-        subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", "-I" + ROOT + "/include", src,
-                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", "-lm", "-o", lib], check=True)
+        subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", f'-DMACRECOMP_HOST="{host}"', "-I" + ROOT + "/include", src,
+                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
         self.lib.state.restype = ctypes.POINTER(State)
         self.s, self.mac = self.lib.state().contents, mac
@@ -164,7 +173,7 @@ class Ours:
         for i in range(8): s.d[i], s.a[i] = 0xD0D0D000 + i, 0
         s.d[0], s.a[0], s.a[1], s.a[5], s.a[7] = d0 & 0xFFFFFFFF, a0, a1, self.mac.a5, sp
         s.x = s.n = s.z = s.v = s.c = 0
-        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w) and not self.lib.dr_trap(w): return None
+        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w) and not self.lib.dr_trap(w) and not self.lib.cl_trap(w): return None
         e = s.a[7]
         return dict(sp=e - sp, out=self.peek(e, max(0, STACK - e)), arena=self.peek(ARENA, 0x400), d0=s.d[0], a0=s.a[0],
                     ccr=s.x << 4 | s.n << 3 | s.z << 2 | s.v << 1 | s.c)
@@ -399,6 +408,9 @@ class Drawing:
         self.a, self.b = [struct.unpack(">I", mac.call(0xA8D8, ret=4)["out"])[0] for _ in range(2)]
         self.map = self.long(self.long(self.COLOUR + 2) & 0xFFFFFF) & 0xFFFFFF
         self.poly = mac.call(0xA122, d0=4000)["a0"]
+        self.table = mac.call(0xA122, d0=8 + 8 * 256)["a0"]
+        device = self.at(self.long(0xCC8))
+        self.device_table = self.at(self.long(self.at(self.long(device + 22)) + 42))
         self.fresh = bytes(mac.mem[:0x1000000])
 
     def long(self, a): return struct.unpack(">I", self.mac.u.mem_read(a, 4))[0]
@@ -426,7 +438,8 @@ class Drawing:
             u.mem_write(self.map, P(">IH", self.BITS, 0x8000 | row) + bounds)
             u.mem_write(self.map + 30, P(">hhhh", 0 if depth < 16 else 16, depth, 1 if depth < 16 else 3, depth if depth < 16 else 5 if depth == 16 else 8))
             u.mem_write(port + 80, P(">II", *[r.getrandbits(depth if depth < 16 else 15 if depth == 16 else 24) for _ in range(2)]))
-            if depth == 2 and u.mem_read(port + 80, 4) == u.mem_read(port + 84, 4): u.mem_write(port + 84, P(">I", 3 - self.long(port + 80)))    # the ROM gets every fourth pixel wrong
+            if depth <= 2 and u.mem_read(port + 80, 4) == u.mem_read(port + 84, 4):         # the ROM gets the last pixel of 32 bits wrong
+                u.mem_write(port + 84, P(">I", (1 << depth) - 1 - self.long(port + 80)))
             u.mem_write(port + 36, b"".join(r.choice((bytes(6), b"\xff" * 6, b"\x80\0" * 3)) for _ in range(2)))
         else:
             u.mem_write(port + 2, P(">IH", self.BITS, row) + bounds)
@@ -451,9 +464,9 @@ class Drawing:
         self.mac.u.mem_write(self.at(self.poly), P(">Hhhhh", 10 + 4 * len(pts), min(a for a, _ in pts), min(b for _, b in pts), max(a for a, _ in pts), max(b for _, b in pts)) +
                              b"".join(P(">hh", *q) for q in pts))
 
-    def both(self, w, stack, arena, fills=False):
+    def both(self, w, stack, arena, fills=False, ret=0):
         self.ours.poke(0, self.mac.mem[:0x1000000])
-        x, y = self.mac.call(w, stack, arena), self.ours.call(w, stack, arena)
+        x, y = self.mac.call(w, stack, arena, ret=ret), self.ours.call(w, stack, arena, ret=ret)
         if x is None or y is None: return x, y
         size = self.row * self.SIDE
         out = []
@@ -468,7 +481,7 @@ class Drawing:
                 data = follow(self.port + k)
                 for step in (0, 6, 0): data = follow(data + step) if data else 0
                 return peek(data, 8) if data else b""       # purged
-            state = q["arena"][:64], peek(follow(self.mac.a5), 4), peek(follow(follow(self.COLOUR + 2)), 42), pat(32), pat(58), *[region(struct.unpack(">I", peek(h, 4))[0]) for h in (self.port + 24, self.port + 28)], region(self.b)
+            state = q["arena"][:64] + q["out"][:ret], peek(follow(self.mac.a5), 4), peek(follow(follow(self.COLOUR + 2)), 42), pat(32), pat(58), *[region(struct.unpack(">I", peek(h, 4))[0]) for h in (self.port + 24, self.port + 28)], region(self.b)
             out.append((q["sp"], peek(self.port, 108), fill, bytes(bits), state))
         return out
 
@@ -554,6 +567,88 @@ def port_state(mac, ours, r, n, only):
     return failed
 
 
+def colour(r, d):
+    """Any, or one of the device's, or near it."""
+    c = struct.unpack(">3H", d.mac.u.mem_read(d.device_table + 10 + 8 * r.randrange(256), 6))
+    return r.choice((c, tuple(min(65535, max(0, v + r.randrange(-3000, 3000))) for v in c), tuple(r.randrange(65536) for _ in c), (r.randrange(65536),) * 3))
+
+
+def device_colours(d, r):
+    """Half of the time another table for the device, with some entries reserved."""
+    if r.random() < .5: return
+    u, t = d.mac.u, d.device_table
+    for i in range(1, 255):
+        c = tuple(r.randrange(65536) for _ in range(3)) if r.random() < .7 else tuple(v << 14 for v in (r.randrange(4), r.randrange(4), r.randrange(4)))
+        u.mem_write(t + 8 + 8 * i, P(">4H", r.choice((0, 0, 0, 0x4000, 0x2000)), *c))
+    u.mem_write(t, P(">I", 50000 + r.randrange(10000)))
+
+
+def colours(mac, ours, r, n, only):
+    names = {"RGBForeColor": (0xAA14, 0), "RGBBackColor": (0xAA15, 0), "GetForeColor": (0xAA19, 0), "GetBackColor": (0xAA1A, 0), "Color2Index": (0xAA33, 4), "ForeColor": (0xA862, 0), "BackColor": (0xA863, 0)}
+    if only and not set(only) & set(names): return 0
+    d, failed = Drawing(mac, ours), 0
+    for name, (w, ret) in names.items():
+        if only and name not in only: continue
+        bad = ran = 0
+        first = ""
+        for _ in range(n):
+            d.setup(r)
+            if d.port == d.OLD and "RGB" in name: continue
+            device_colours(d, r)
+            c = colour(r, d)
+            if w < 0xAA00: c = (r.choice((33, 30, 205, 341, 409, 273, 137, 69)),)
+            x, y = d.both(w, P(">I", c[0] if w < 0xAA00 else ARENA), P(">3H", *(c * 3)[:3]), ret=ret)
+            if x is None: first = first or f"ROM: {mac.bad}"; continue
+            ran += 1
+            if y is None or x != y:
+                bad += 1
+                first = first or f"colour {c}: " + ("not done" if y is None else d.differ(x, y))
+        failed += bool(bad or not ran)
+        print(f"{name:16} {ran - bad}/{ran}" + (f"  {first[:600]}" if bad or not ran else ""))
+    return failed
+
+
+def copying(mac, ours, r, n, only):
+    if only and "CopyBits" not in only: return 0
+    d, tally, first = Drawing(mac, ours), {}, {}
+    u, SRC, BITS = mac.u, 0xC50200, 0xC70000
+    for _ in range(n * 6):
+        d.setup(r)
+        if d.port == d.OLD or d.depth > 8: continue
+        device_colours(d, r)
+        u.mem_write(d.port + 36, bytes(6) + b"\xff" * 6)
+        u.mem_write(d.port + 80, P(">II", (1 << d.depth) - 1, 0))
+        depth, mode = r.choice((1, 2, 4, 8, 8, 8)), r.choice((0, 0, 0, 1, 2, 3, 4, 5, 6, 7))
+        bitmap = depth == 1
+        if mode == 4 and not bitmap: mode = 0
+        row, (y, x) = 64 * depth // 8 + 2 * r.randrange(3), r.choice(((0, 0), (r.randrange(-50, 50), r.randrange(-50, 50))))
+        base, bounds = BITS, P(">4h", y, x, y + 64, x + 64)
+        overlap = depth == d.depth and not bitmap and r.random() < .3
+        n_ = 1 << depth
+        if overlap: base, row, (y, x) = d.BITS, d.row, d.origin; bounds = P(">4h", y, x, y + d.SIDE, x + d.SIDE)
+        else: u.mem_write(BITS, r.randbytes(row * 64))
+        same = r.random() < .3 or overlap       # the ROM garbles a copy onto itself that changes colours
+        u.mem_write(d.at(d.table), P(">IHH", d.long(d.device_table) if same else 777, 0, n_ - 1) + b"".join(P(">4H", i, *colour(r, d)) for i in range(n_)))
+        u.mem_write(SRC, P(">IH", base, (0 if bitmap else 0x8000) | row) + bounds + bytes(16) + P(">4h", 0, depth, 1, depth) + P(">III", 0, d.table, 0))
+        h, w = r.randrange(0, 64), r.randrange(0, 64)
+        sy, sx = y + r.randrange(0, 65 - h), x + r.randrange(0, 65 - w)
+        ty, tx = d.origin[0] + r.randrange(-10, d.SIDE), d.origin[1] + r.randrange(-10, d.SIDE)
+        mask = 0
+        if r.random() < .4:
+            d.ragged(r, d.b, 60); mask = d.b
+            mac.call(0xA8E0, P(">hhI", ty + 20, tx + 20, mask))
+        a, b = d.both(0xA8EC, P(">IHIIII", mask, mode, ARENA + 8, ARENA, d.port + 2, SRC), P(">8h", sy, sx, sy + h, sx + w, ty, tx, ty + h, tx + w))
+        k = f"{depth} to {d.depth} bits" + (" same table" if same and depth == d.depth and not bitmap else "")
+        t = tally.setdefault(k, [0, 0])
+        if a is None: first.setdefault(k, f"ROM: {mac.bad}"); t[1] += 1; continue
+        t[1] += 1
+        if b is not None and a == b: t[0] += 1
+        else: first.setdefault(k, f"mode {mode} {'mask ' if mask else ''}{'overlap ' if overlap else ''}src {sy, sx} {h}x{w} dst {ty, tx} origin {d.origin}: " + ("not done" if b is None else d.differ(a, b)))
+    for k, (good, ran) in sorted(tally.items()):
+        print(f"CopyBits {k:24} {good}/{ran}" + (f"  {first[k][:500]}" if good != ran else ""))
+    return sum(good != ran for good, ran in tally.values())
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("rom")
@@ -592,6 +687,8 @@ def main():
             print(f"{name:14} {ran - bad}/{ran}" + (f"  {first}" if first else ""))
         failed += regions(mac, ours, random.Random(a.seed), a.n, a.only)
         failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
+        failed += colours(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
+        failed += copying(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += drawing(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only)
         if not a.only or "Elems" in a.only: elementary(mac, ours, random.Random(a.seed), a.n)
     return failed > 0

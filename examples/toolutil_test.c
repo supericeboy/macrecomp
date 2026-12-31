@@ -64,6 +64,13 @@ int main(void)
     expect("SecondsToDate", m68k_r16(A) * 100 + m68k_r16(A + 12), 198901);
     tu_trap(0xA9C7); expect("DateToSeconds", M.d[0], 0xA0000000u);
 
+    m68k_w16(A, 8392); m68k_w16(A + 2, 0); m68k_w16(A + 4, 65535);
+    push32(A); push32(B); push16(8); tu_trap(0xA82E);
+    expect("RGB2HSV", m68k_r16(B) << 16 | m68k_r16(B + 2), 45089u << 16 | 65535);
+    m68k_w16(A, 65535); m68k_w16(A + 2, 44718); m68k_w16(A + 4, 62781);
+    push32(A); push32(B); push16(7); tu_trap(0xA82E);
+    expect("HSV2RGB", m68k_r16(B + 2) << 16 | m68k_r16(B + 4), 19943u << 16 | 19947);
+
     number(A, 0x3FFF, 0x80000000, 0); number(B, 0x4000, 0xC0000000, 0);     /* 1 and 3 */
     fp(6, B, A); expect("1/3", m68k_r16(A) << 16 | (m68k_r32(A + 6) & 0xFFFF), 0x3FFDAAAB);
     fp(8, B, A); expect("1/3 < 3", (uint32_t)(M.c && M.x && M.n && !M.z && !M.v), 1);

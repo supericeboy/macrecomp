@@ -1,9 +1,8 @@
 /* toolutil.c - Toolbox calls that only compute (see toolutil.h).
  *
- * Results follow a Quadra's ROM, compared call by call with tools/rom_check.py. The
- * exceptions are FracSin and FracCos, which are correctly rounded here (the ROM is off
- * by up to 600 units of 2^-30), and the colour conversions, which follow Executor's
- * (MIT, Abacus Research and Development; the ROM side could not be run). */
+ * Results follow a Quadra's ROM and the packages of its System file, compared call by
+ * call with tools/rom_check.py. The exceptions are FracSin and FracCos, which are
+ * closer to the true value here (the ROM is off by up to 600 units of 2^-30). */
 #include "macrecomp/toolutil.h"
 #include "macrecomp/m68k.h"
 
@@ -221,43 +220,38 @@ static void time_string(uint32_t secs, int with_seconds, uint32_t to, uint32_t i
     m68k_w8(to, at - to - 1);
 }
 
-/* ---- colours: SmallFract components, 65535 is 1 (after Executor's qCConv.cpp) ---- */
-static uint32_t part(uint32_t a, uint32_t b) { return (uint32_t)((uint64_t)a * b / 65535); }
-static uint32_t degrees(uint32_t a) { return a * 65535 / 360; }
-
+/* ---- colours: SmallFract components, a hue of 65536 would be a full circle ---- */
 static void rgb_to_hsv(uint32_t from, uint32_t to)
 {
-    const uint32_t r = m68k_r16(from), g = m68k_r16(from + 2), b = m68k_r16(from + 4);
-    const uint32_t most = r > g ? (r > b ? r : b) : g > b ? g : b, least = r < g ? (r < b ? r : b) : g < b ? g : b;
-    const uint32_t delta = most - least, s = most ? (uint32_t)((uint64_t)delta * 65535 / most) : 0;
-    uint32_t h = 0;
-    if (s) {
-        uint32_t base, p, q;                        /* the hue is base, plus p's or minus q's share of 60 degrees */
-        if (r == most)      { p = g; q = b; base = p >= q ? 0 : degrees(360); }
-        else if (g == most) { p = b; q = r; base = degrees(120); }
-        else                { p = r; q = g; base = degrees(240); }
-        const uint32_t share = part((uint32_t)((uint64_t)(p > q ? p - q : q - p) * 65535 / delta), degrees(60));
-        h = p >= q ? base + share : base - share;
+    const int32_t r = (int32_t)m68k_r16(from), g = (int32_t)m68k_r16(from + 2), b = (int32_t)m68k_r16(from + 4);
+    const int32_t most = r > g ? (r > b ? r : b) : g > b ? g : b, least = r < g ? (r < b ? r : b) : g < b ? g : b;
+    const int32_t delta = most - least;
+    int32_t h = 0, s = most ? fix_divide(delta, most, 16) : 0;
+    if (delta) {                                    /* in sixths of the circle, as a Fixed */
+        const int32_t dr = fix_divide(most - r, delta, 16), dg = fix_divide(most - g, delta, 16), db = fix_divide(most - b, delta, 16);
+        h = r == most ? db - dg : g == most ? 0x20000 + dr - db : 0x40000 + dg - dr;
+        h /= 6;
+        if (h < 0) h += 0x10000;
     }
-    m68k_w16(to, h);
-    m68k_w16(to + 2, s);
-    m68k_w16(to + 4, most);
+    m68k_w16(to, (uint32_t)h);
+    m68k_w16(to + 2, (uint32_t)(s > 65535 ? 65535 : s));
+    m68k_w16(to + 4, (uint32_t)most);
 }
 
 static void hsv_to_rgb(uint32_t from, uint32_t to)
 {
-    const uint32_t h = m68k_r16(from), s = m68k_r16(from + 2), v = m68k_r16(from + 4);
+    const uint32_t h = m68k_r16(from) * 6, s = m68k_r16(from + 2), v = m68k_r16(from + 4);
     uint32_t r = v, g = v, b = v;
     if (s) {
-        const uint32_t sextant = h * 6 / 65535, f = 6 * (h - degrees(sextant * 60));
-        const uint32_t p = part(v, 65535 - s), q = part(v, 65535 - part(s, f)), t = part(v, 65535 - part(s, 65535 - f));
-        switch (sextant) {
-        case 0:  g = t; b = p; break;
-        case 1:  r = q; b = p; break;
-        case 2:  r = p; b = t; break;
-        case 3:  r = p; g = q; break;
-        case 4:  r = t; g = p; break;
-        default: g = p; b = q; break;
+        const int32_t range = scaled((int64_t)v * s, 16), part = scaled((int64_t)range * (h & 0xFFFF), 16);
+        const uint32_t low = v - (uint32_t)range, up = low + (uint32_t)part, down = v - (uint32_t)part;
+        switch (h >> 16) {
+        case 0:  g = up; b = low; break;
+        case 1:  r = down; b = low; break;
+        case 2:  r = low; b = up; break;
+        case 3:  r = low; g = down; break;
+        case 4:  r = up; g = low; break;
+        default: g = low; b = down; break;
         }
     }
     m68k_w16(to, r);

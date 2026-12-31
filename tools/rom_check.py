@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare runtime/toolutil.c and sane.c with a real Macintosh ROM.
 
-    rom_check.py <quadra 800 rom> <ram image> [-n CASES] [--seed N] [name...]
+    rom_check.py <quadra 800 rom> <ram image> [-n CASES] [--seed N] [--system FILE] [name...]
 
 The RAM image is physical memory of a Mac running that ROM (QEMU: `pmemsave 0 0x4000000
 ram.bin` once the Finder is up), taken in 24-bit mode; it holds the trap tables. Every call
@@ -17,6 +17,9 @@ direction, the manual does not). Elementary functions are compared in units of t
 place; sines and powers are left out, because the ROM's need instructions the model has
 wrong (it makes 3^2.5 nine). The
 ROM is only called, never read. Bring your own; neither file belongs in this repository.
+
+--system is the resource fork of the Mac's System file. The colour conversions are in its
+PACK 12, not in the ROM, and are compared only with it.
 
 Needs a C compiler and `pip install unicorn`.
 """
@@ -81,6 +84,21 @@ class Mac:
         e=u.reg_read(UC_M68K_REG_A7)
         sr=u.reg_read(UC_M68K_REG_SR)
         return dict(sp=e-(STACK-len(stack)-ret),out=bytes(u.mem_read(e,max(0,STACK-e))) if e<=STACK else b'',arena=bytes(u.mem_read(ARENA,0x400)),d0=u.reg_read(UC_M68K_REG_D0)&0xFFFFFFFF,a0=u.reg_read(UC_M68K_REG_A0)&0xFFFFFFFF,ccr=sr&31)
+
+def add_pack12(mac, system):
+    """Puts the colour package in memory and calls it there."""
+    import macresources
+    at, pack = 0xC40000, next(bytes(r.data) for r in macresources.parse_file(open(system, "rb").read())
+                              if bytes(r.type) == b"PACK" and r.id == 12)
+    mac.u.mem_write(at, pack)
+
+    def skip(u, a, n, _):     # it finds and locks its own handle, but it is in no heap here
+        if at <= a < at + len(pack) and int.from_bytes(u.mem_read(a, 2), "big") in (0xA128, 0xA029, 0xA02A):
+            u.reg_write(UC_M68K_REG_PC, a + 2)
+    mac.u.hook_add(UC_HOOK_CODE, skip, begin=at, end=at + len(pack))
+    others = mac.vec
+    mac.vec = lambda w: at if w == 0xA82E else others(w)
+
 
 class State(ctypes.Structure):
     _fields_ = [("d", ctypes.c_uint32 * 8), ("a", ctypes.c_uint32 * 8), ("pc", ctypes.c_uint32), ("x", ctypes.c_int),
@@ -210,6 +228,9 @@ def cases(r, qd):
         "FCMP": (lambda: arithmetic(8), ("sp", "ccr")), "FREM": (lambda: arithmetic(0x0C), state),
         "FX2": (convert, state), "FZ2X": (lambda: arithmetic(0x0E), state),
     }
+    part = lambda: r.choice((r.randrange(65536), r.randrange(256) * 257, r.randrange(9), 0, 65535))
+    for name, op in (("RGB2HSV", 8), ("HSV2RGB", 7)):
+        t[name] = (lambda op=op: dict(w=0xA82E, stack=P(">HII", op, ARENA + 16, ARENA), arena=P(">HHH", part(), part(), part())), ("sp", "arena"))
     for name, op in (("FADD", 0), ("FSUB", 2), ("FMUL", 4), ("FDIV", 6)): t[name] = (lambda op=op: arithmetic(op), state)
     for name, op in (("FSQRT", 0x12), ("FRINT", 0x14), ("FTINT", 0x16), ("FNEG", 0x0D), ("FABS", 0x0F)): t[name] = (lambda op=op: one(0xA9EB, op), state)
     return t
@@ -259,15 +280,17 @@ def main():
     ap.add_argument("rom")
     ap.add_argument("ram")
     ap.add_argument("only", nargs="*")
+    ap.add_argument("--system")
     ap.add_argument("-n", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     mac, failed = Mac(a.rom, a.ram), 0
+    if a.system: add_pack12(mac, a.system)
     qd = struct.unpack(">I", mac.ram0[mac.a5:mac.a5 + 4])[0]
     with tempfile.TemporaryDirectory() as tmp:
         ours = Ours(tmp, mac)
         for name, (make, what) in cases(random.Random(a.seed), qd).items():
-            if a.only and name not in a.only: continue
+            if (a.only and name not in a.only) or ("HSV" in name and not a.system): continue
             bad, first, ran = 0, None, 0
             for _ in range(a.n):
                 k = make()

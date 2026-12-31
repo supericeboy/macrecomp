@@ -16,6 +16,7 @@ extern "C" {
 uint32_t mr_handle_new(uint32_t size);                  /* 0: no memory */
 int      mr_handle_resize(uint32_t handle, uint32_t size);      /* 0: no memory */
 void     mr_handle_dispose(uint32_t handle);
+uint32_t mr_handle_size(uint32_t handle);
 
 /* A region taken apart. rows[i] is where the columns col[first[i]..first[i+1]) switch;
  * columns are ascending and unique within a row, and rows ascend. */
@@ -38,6 +39,8 @@ void shape_offset(Shape *s, int dh, int dv);
 
 enum { SECT, UNION, DIFF, XOR };
 void shape_combine(Shape *out, const Shape *a, const Shape *b, int op);     /* out is neither */
+
+void shape_inset(Shape *out, const Shape *in, int dh, int dv);
 
 /* Walks down a shape: the columns that are on a row, as pairs [start, end). */
 typedef struct { const Shape *s; int next, n; int16_t on[2048]; } Walk;

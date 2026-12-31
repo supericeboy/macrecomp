@@ -245,6 +245,15 @@ static void inset_rows(Shape *out, const Shape *in, int d)
     shape_free(&up); shape_free(&down);
 }
 
+void shape_inset(Shape *out, const Shape *in, int dh, int dv)
+{
+    Shape t;
+    shape_init(&t);
+    inset_columns(&t, in, dh);
+    inset_rows(out, &t, dv);
+    shape_free(&t);
+}
+
 static void inset(uint32_t h, int dh, int dv)
 {
     Shape t;

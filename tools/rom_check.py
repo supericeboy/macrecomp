@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare runtime/toolutil.c and sane.c with a real Macintosh ROM.
+"""Compare the runtime's Toolbox routines with a real Macintosh ROM.
 
     rom_check.py <quadra 800 rom> <ram image> [-n CASES] [--seed N] [--system FILE] [name...]
 
@@ -21,6 +21,10 @@ ROM is only called, never read. Bring your own; neither file belongs in this rep
 
 --system is the resource fork of the Mac's System file. The colour conversions are in its
 PACK 12, not in the ROM, and are compared only with it.
+
+Drawing is compared pixel by pixel: the ROM draws into a bitmap in memory, in an old or a
+colour port of any depth with random regions, pen, patterns and colours, and so do we from
+a copy of the same memory. The top bit of a 16-bit pixel is not compared.
 
 Needs a C compiler and `pip install unicorn`.
 """
@@ -138,9 +142,9 @@ class Ours:
                     "void mr_watch_hit(uint32_t a,uint32_t v){(void)a;(void)v;} void *state(void){ return &M; }\n"
                     # handles for region.c: 64 slots of 32 KB
                     "static int used; uint32_t mr_handle_new(uint32_t n){ (void)n; uint32_t h=0xD00000+4*used; m68k_w32(h,0xD01000+0x8000*(used++%64)); return h; }\n"
-                    "int mr_handle_resize(uint32_t h,uint32_t n){ return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; }\n")
+                    "int mr_handle_resize(uint32_t h,uint32_t n){ return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; } uint32_t mr_handle_size(uint32_t h){ (void)h; return 8; }\n")
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", "-I" + ROOT + "/include", src,
-                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", "-lm", "-o", lib], check=True)
+                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
         self.lib.state.restype = ctypes.POINTER(State)
         self.s, self.mac = self.lib.state().contents, mac
@@ -159,7 +163,7 @@ class Ours:
         for i in range(8): s.d[i], s.a[i] = 0xD0D0D000 + i, 0
         s.d[0], s.a[0], s.a[1], s.a[5], s.a[7] = d0 & 0xFFFFFFFF, a0, a1, self.mac.a5, sp
         s.x = s.n = s.z = s.v = s.c = 0
-        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w): return None
+        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w) and not self.lib.dr_trap(w): return None
         e = s.a[7]
         return dict(sp=e - sp, out=self.peek(e, max(0, STACK - e)), arena=self.peek(ARENA, 0x400), d0=s.d[0], a0=s.a[0],
                     ccr=s.x << 4 | s.n << 3 | s.z << 2 | s.v << 1 | s.c)
@@ -382,6 +386,129 @@ def regions(mac, ours, r, n, only):
     return failed
 
 
+class Drawing:
+    """A colour and an old port in the ROM's memory, which is copied to our side before a call."""
+    COLOUR, OLD, BITS, SIDE = 0xC50000, 0xC50100, 0xC60000, 128
+
+    def __init__(self, mac, ours):
+        self.mac, self.ours = mac, ours
+        mac.u.mem_write(self.COLOUR, bytes(0x200))
+        mac.call(0xA86F, P(">I", self.OLD))
+        mac.call(0xAA00, P(">I", self.COLOUR))
+        self.a, self.b = [struct.unpack(">I", mac.call(0xA8D8, ret=4)["out"])[0] for _ in range(2)]
+        self.map = self.long(self.long(self.COLOUR + 2) & 0xFFFFFF) & 0xFFFFFF
+        self.poly = mac.call(0xA122, d0=4000)["a0"]
+        self.fresh = bytes(mac.mem[:0x1000000])
+
+    def long(self, a): return struct.unpack(">I", self.mac.u.mem_read(a, 4))[0]
+    def at(self, handle): return self.long(handle) & 0xFFFFFF
+
+    def ragged(self, r, h, span):
+        """A few rectangles joined or cut out, as region h."""
+        rect = lambda k, a: self.mac.call(0xA8DE, P(">hhhhI", *a, k))
+        rect(h, (span + 9, span + 9, -9, -9) if r.random() < .5 else box(r, span))
+        for _ in range(r.choice((0, 0, 1, 3))):
+            rect(self.a, box(r, span))
+            self.mac.call(r.choice((0xA8E5, 0xA8E6, 0xA8E7)), P(">III", h, self.a, h))
+
+    def setup(self, r):
+        u, side = self.mac.u, self.SIDE
+        ctypes.memmove(self.mac.mem, self.fresh, len(self.fresh))      # every case from the same state
+        self.port = port = r.choice((self.COLOUR, self.COLOUR, self.OLD))
+        self.depth = depth = r.choice((8, 8, 8, 1, 2, 4, 16, 32)) if port == self.COLOUR else 1
+        self.row = row = side * depth // 8
+        x, y = r.choice(((0, 0), (0, 0), (r.randrange(-40, 40), r.randrange(-40, 40))))
+        bounds = P(">hhhh", y, x, y + side, x + side)
+        self.origin = y, x
+        u.mem_write(self.BITS, bytes(row * side) if r.random() < .3 else r.randbytes(row) * side)
+        if port == self.COLOUR:
+            u.mem_write(self.map, P(">IH", self.BITS, 0x8000 | row) + bounds)
+            u.mem_write(self.map + 30, P(">hhhh", 0 if depth < 16 else 16, depth, 1 if depth < 16 else 3, depth if depth < 16 else 5 if depth == 16 else 8))
+            u.mem_write(port + 80, P(">II", *[r.getrandbits(depth if depth < 16 else 15 if depth == 16 else 24) for _ in range(2)]))
+            if depth == 2 and u.mem_read(port + 80, 4) == u.mem_read(port + 84, 4): u.mem_write(port + 84, P(">I", 3 - self.long(port + 80)))    # the ROM gets every fourth pixel wrong
+            u.mem_write(port + 36, b"".join(r.choice((bytes(6), b"\xff" * 6, b"\x80\0" * 3)) for _ in range(2)))
+        else:
+            u.mem_write(port + 2, P(">IH", self.BITS, row) + bounds)
+            u.mem_write(port + 80, P(">II", *r.choice(((33, 30), (33, 30), (30, 33), (33, 33)))))
+        u.mem_write(port + 16, bounds)
+        self.mac.call(0xA873, P(">I", port))
+        self.ragged(r, self.long(port + 24), side // 2)
+        self.ragged(r, self.long(port + 28), side // 2)
+        for k in (24, 28):
+            self.mac.call(0xA8E0, P(">hhI", y + side // 4, x + side // 4, self.long(port + k)))
+        pat = lambda: r.choice((b"\xff" * 8, b"\xaa\x55" * 4, bytes(8), r.randbytes(8)))
+        for trap in (0xA87C, 0xA89D): self.mac.call(trap, P(">I", ARENA), pat())           # BackPat, PenPat
+        size = r.choice(((1, 1), (1, 1), (2, 2), (r.randrange(0, 7), r.randrange(0, 7))))
+        u.mem_write(port + 48, P(">hh", y + r.randrange(-10, side + 10), x + r.randrange(-10, side + 10)) + P(">hhh", *size, r.choice((8, 8, 8, 10, r.randrange(8, 16)))))
+        u.mem_write(port + 66, P(">h", r.choice((0, 0, 0, 0, 0, 0, -1))))
+
+    def polygon(self, r):
+        y, x = self.origin
+        n, big = r.choice((3, 3, 4, 5, 8)), r.choice((8, 40, self.SIDE))
+        pts = [(y + r.randrange(big), x + r.randrange(big)) for _ in range(n)]
+        if r.random() < .8: pts.append(pts[0])
+        self.mac.u.mem_write(self.at(self.poly), P(">Hhhhh", 10 + 4 * len(pts), min(a for a, _ in pts), min(b for _, b in pts), max(a for a, _ in pts), max(b for _, b in pts)) +
+                             b"".join(P(">hh", *q) for q in pts))
+
+    def both(self, w, stack, arena, fills=False):
+        self.ours.poke(0, self.mac.mem[:0x1000000])
+        x, y = self.mac.call(w, stack, arena), self.ours.call(w, stack, arena)
+        if x is None or y is None: return x, y
+        size = self.row * self.SIDE
+        out = []
+        for q, peek in ((x, lambda a, n: bytes(self.mac.u.mem_read(a, n))), (y, self.ours.peek)):
+            follow = lambda a: struct.unpack(">I", peek(a, 4))[0] & 0xFFFFFF
+            fill = b"" if self.port == self.OLD or not fills else peek(follow(follow(follow(self.port + 62)) + 6), 8)
+            bits = bytearray(peek(self.BITS - 256, size + 512))
+            if self.depth == 16: bits[256:256 + size:2] = bytes(v & 0x7F for v in bits[256:256 + size:2])        # the top bit has no meaning
+            out.append((q["sp"], peek(self.port, 108), fill, bytes(bits)))
+        return out
+
+    def differ(self, x, y):
+        if x[:3] != y[:3]: return "state " + (f"sp {x[0]}/{y[0]} fill pattern {x[2].hex()}/{y[2].hex()} port " + " ".join(f"{i}:{a:02x}/{b:02x}" for i, (a, b) in enumerate(zip(x[1], y[1])) if a != b))
+        at = [i - 256 for i, (a, b) in enumerate(zip(x[3], y[3])) if a != b]
+        i = at[0]
+        return f"{len(at)} bytes, first at row {i // self.row} byte {i % self.row}: ROM {x[3][i + 256]:02x} ours {y[3][i + 256]:02x}"
+
+
+def drawing(mac, ours, r, n, only):
+    names = {}
+    for kind, base in (("Rect", 0xA8A1), ("RoundRect", 0xA8B0), ("Oval", 0xA8B7), ("Poly", 0xA8C6), ("Rgn", 0xA8D2)):
+        for i, verb in enumerate(("Frame", "Paint", "Erase", "Invert", "Fill")): names[verb + kind] = base + i, kind, i
+    names["LineTo"], names["Line"] = (0xA891, "Line", 1), (0xA892, "Line", 1)
+    if only and not set(only) & set(names): return 0
+    d, failed = Drawing(mac, ours), 0
+    for name, (w, kind, verb) in names.items():
+        if only and name not in only: continue
+        bad = ran = 0
+        first = ""
+        for _ in range(n):
+            d.setup(r)
+            y, x = d.origin
+            big = r.choice((6, 40, d.SIDE))
+            t, l = y + r.randrange(-5, d.SIDE - 5), x + r.randrange(-5, d.SIDE - 5)
+            arena = P(">hhhh", t, l, t + r.randrange(-1, big), l + r.randrange(-1, big)) + r.choice((b"\xff" * 8, r.randbytes(8)))
+            what = P(">I", ARENA)
+            if kind == "Poly": d.polygon(r); what = P(">I", d.poly)
+            if kind == "Rgn":
+                d.ragged(r, d.b, d.SIDE // 2); mac.call(0xA8E0, P(">hhI", y + 20, x + 20, d.b)); what = P(">I", d.b)
+            if kind == "RoundRect": what = P(">hh", r.randrange(0, 40), r.randrange(0, 40)) + what
+            if verb == 4: what = P(">I", ARENA + 8) + what
+            if kind == "Line": what = P(">hh", *((t, l) if w == 0xA891 else (r.randrange(-40, 40), r.randrange(-40, 40))))
+            pen = bytes(mac.u.mem_read(d.port + 48, 10))
+            a, b = d.both(w, what, arena, verb == 4)
+            if a is None: first = first or f"ROM: {mac.bad}"; continue
+            ran += 1
+            if b is None or a != b:
+                bad += 1
+                if not first or len(first) > 260:
+                    first = (f"depth {d.depth} {'old' if d.port == d.OLD else 'colour'} origin {d.origin} pen {struct.unpack('>5h', pen)} args {what.hex()} arena {arena.hex()}: " +
+                             ("not done" if b is None else d.differ(a, b)))
+        failed += bool(bad or not ran)
+        print(f"{name:16} {ran - bad}/{ran}" + (f"  {first[:600]}" if bad or not ran else ""))
+    return failed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("rom")
@@ -419,6 +546,7 @@ def main():
             failed += bool(bad or not ran)
             print(f"{name:14} {ran - bad}/{ran}" + (f"  {first}" if first else ""))
         failed += regions(mac, ours, random.Random(a.seed), a.n, a.only)
+        failed += drawing(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only)
         if not a.only or "Elems" in a.only: elementary(mac, ours, random.Random(a.seed), a.n)
     return failed > 0
 

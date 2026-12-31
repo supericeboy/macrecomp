@@ -1,0 +1,25 @@
+/* draw.h - QuickDraw's lines and shapes, in black and white or colour ports.
+ *
+ * Draws straight into the bitmap or pixel map of the current port, in guest memory. A
+ * call that needs something this does not do (a picture or region being recorded, a
+ * port with its own drawing procedures, colour patterns, arithmetic modes) is refused
+ * before it has any effect, so that a host with another QuickDraw can take it. */
+#ifndef MACRECOMP_DRAW_H
+#define MACRECOMP_DRAW_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Set by the host to be told what changed: the bitmap's base address, and a rectangle
+ * counted from its top left corner. */
+extern void (*dr_drew)(uint32_t base, int top, int left, int bottom, int right);
+
+int dr_trap(uint16_t word);         /* carries out a drawing call, or returns 0 */
+
+#ifdef __cplusplus
+}
+#endif
+#endif

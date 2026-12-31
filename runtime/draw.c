@@ -1,0 +1,430 @@
+/* draw.c - QuickDraw's lines and shapes (see draw.h).
+ *
+ * Every shape is turned into a region, cut to the port's visible and clip regions and
+ * filled a row at a time. Which pixels a shape covers was worked out from what a
+ * Quadra's ROM draws, and is compared with it pixel by pixel by tools/rom_check.py. */
+#include "macrecomp/draw.h"
+#include "macrecomp/region.h"
+#include "macrecomp/m68k.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+void (*dr_drew)(uint32_t base, int top, int left, int bottom, int right);
+
+static uint32_t pop16(void) { const uint32_t v = m68k_r16(SP); SP += 2; return v; }
+static uint32_t pop32(void) { const uint32_t v = m68k_r32(SP); SP += 4; return v; }
+static int pops(void) { return (int16_t)pop16(); }
+static int rd(uint32_t a) { return (int16_t)m68k_r16(a); }
+static void wr(uint32_t a, int v) { m68k_w16(a, (uint32_t)v & 0xFFFF); }
+
+/* ---- the port ---- */
+enum {      /* offsets that GrafPort and CGrafPort share, and those of either */
+    PORT_BITS = 2, PORT_VERSION = 6, PORT_RECT = 16, VIS_RGN = 24, CLIP_RGN = 28, BK_PAT = 32, FILL_PAT = 40,
+    PN_LOC = 48, PN_SIZE = 52, PN_MODE = 56, PN_PAT = 58, FILL_PIXPAT = 62, PN_VIS = 66, FG_COLOR = 80, BK_COLOR = 84,
+    PIC_SAVE = 92, RGN_SAVE = 96, POLY_SAVE = 100, GRAF_PROCS = 104
+};
+enum { MAIN_DEVICE = 0x8A4, HILITE_MODE = 0x938 };
+enum { FRAME, PAINT, ERASE, INVERT, FILL };
+
+typedef struct {
+    uint32_t base, row, fore, back, used;
+    int depth, top, left, bottom, right;            /* the bounds */
+} Target;
+
+static uint32_t the_port(void) { return m68k_r32(m68k_r32(M.a[5])); }
+static int in_colour(uint32_t port) { return (m68k_r16(port + PORT_VERSION) & 0xC000) == 0xC000; }
+
+/* The screen's pixel map, when an old port draws on a colour screen. */
+static uint32_t screen_map(uint32_t base)
+{
+    const uint32_t device = m68k_r32(MAIN_DEVICE);
+    if (!device || device == 0xFFFFFFFF) return 0;
+    const uint32_t map = m68k_r32(m68k_r32(m68k_r32(device) + 22));
+    return m68k_r32(map) == base ? map : 0;
+}
+
+static int target(Target *t, uint32_t port)
+{
+    uint32_t map = port + PORT_BITS;
+    const int colour = in_colour(port);
+    if (colour) map = m68k_r32(m68k_r32(map));
+    t->base = m68k_r32(map);
+    t->depth = 1;
+    if (colour) t->depth = rd(map + 32);
+    else {
+        const uint32_t screen = screen_map(t->base);
+        if (screen) { map = screen; t->depth = rd(map + 32); }
+    }
+    t->row = m68k_r16(map + 4) & 0x3FFF;
+    const uint32_t bounds = colour ? map + 6 : port + PORT_BITS + 6;
+    t->top = rd(bounds); t->left = rd(bounds + 2); t->bottom = rd(bounds + 4); t->right = rd(bounds + 6);
+    t->fore = m68k_r32(port + FG_COLOR);
+    t->back = m68k_r32(port + BK_COLOR);
+    if (!colour) {      /* planes: black is 33, white 30; on a colour screen only those two here */
+        if (t->depth > 8 || (t->depth > 1 && ((t->fore != 33 && t->fore != 30) || (t->back != 33 && t->back != 30)))) return 0;
+        t->fore = t->fore & 1 ? 0xFFFFFFFF : 0;
+        t->back = t->back & 1 ? 0xFFFFFFFF : 0;
+    }
+    /* Two colours that are one pixel value on a shallow screen are kept apart. */
+    if (colour && t->depth <= 2 && t->fore == t->back) {
+        const uint32_t f = port + 36, b = port + 42;
+        if (m68k_r32(f) != m68k_r32(b) || m68k_r16(f + 4) != m68k_r16(b + 4))
+            t->fore = m68k_r32(f) || m68k_r16(f + 4) ? 0xFFFFFFFF : 0;
+    }
+    /* Direct pixels have a part without a colour, on top, which stays out of it. */
+    t->used = t->depth == 16 ? 0x7FFF : t->depth == 32 ? 0xFFFFFF : 0xFFFFFFFF;
+    return t->depth == 1 || t->depth == 2 || t->depth == 4 || t->depth == 8 || t->depth == 16 || t->depth == 32;
+}
+
+static uint32_t get_pixel(uint32_t line, int depth, int x)
+{
+    if (depth == 8) return m68k_r8(line + (uint32_t)x);
+    if (depth == 16) return m68k_r16(line + 2 * (uint32_t)x);
+    if (depth == 32) return m68k_r32(line + 4 * (uint32_t)x);
+    const int bit = x * depth;
+    return m68k_r8(line + (uint32_t)(bit >> 3)) >> (8 - depth - (bit & 7)) & ((1u << depth) - 1);
+}
+
+static void put_pixel(uint32_t line, int depth, int x, uint32_t v)
+{
+    if (depth == 8) m68k_w8(line + (uint32_t)x, v & 0xFF);
+    else if (depth == 16) m68k_w16(line + 2 * (uint32_t)x, v & 0xFFFF);
+    else if (depth == 32) m68k_w32(line + 4 * (uint32_t)x, v);
+    else {
+        const int bit = x * depth, shift = 8 - depth - (bit & 7);
+        const uint32_t at = line + (uint32_t)(bit >> 3), mask = ((1u << depth) - 1) << shift;
+        m68k_w8(at, (m68k_r8(at) & ~mask) | (v << shift & mask));
+    }
+}
+
+/* ---- painting a shape ---- */
+static const uint8_t black[8] = { 255, 255, 255, 255, 255, 255, 255, 255 };
+static Shape S, T, Clip, Vis;
+
+/* Where the 8 by 8 pattern is that a port has in a field: there in an old port; in a colour
+ * port behind the pixel pattern's data handle, or in the pixel pattern itself if a host
+ * gives it no data. 0: a pattern in colours. */
+static uint32_t pattern_at(uint32_t port, uint32_t field, uint32_t pixel_field)
+{
+    if (!in_colour(port)) return port + field;
+    const uint32_t pat = m68k_r32(m68k_r32(port + pixel_field)), data = m68k_r32(pat + 6);
+    if (m68k_r16(pat)) return 0;
+    return data && mr_handle_size(data) >= 8 ? m68k_r32(data) : pat + 20;
+}
+
+static int pattern(uint8_t out[8], uint32_t from)
+{
+    for (uint32_t i = 0; from && i < 8; i++) out[i] = (uint8_t)m68k_r8(from + i);
+    return from != 0;
+}
+
+static void paint(const Target *t, uint32_t port, const Shape *s, const uint8_t pat[8], int mode)
+{
+    static Walk w;
+    static Shape visible, cut;
+    int box[4] = { 0x7FFF, 0x7FFF, -0x8000, -0x8000 };
+    if (shape_is_empty(s)) return;
+    shape_read(&Vis, m68k_r32(port + VIS_RGN));
+    shape_read(&Clip, m68k_r32(port + CLIP_RGN));
+    shape_combine(&visible, &Vis, &Clip, SECT);
+    shape_rect(&Clip, t->top, t->left, t->bottom, t->right);
+    shape_combine(&Vis, &visible, &Clip, SECT);
+    shape_combine(&cut, s, &Vis, SECT);
+    if (shape_is_empty(&cut)) return;
+    const uint8_t flip = mode & 4 ? 0xFF : 0;
+    walk_start(&w, &cut);
+    for (int y = cut.row[0]; y != 0x7FFF;) {
+        const int next = walk_to(&w, y);
+        for (; w.n && y < next; y++) {
+            const uint32_t line = t->base + (uint32_t)(y - t->top) * t->row;
+            const uint8_t bits = pat[y & 7] ^ flip;
+            for (int i = 0; i + 1 < w.n; i += 2) {
+                for (int at = w.on[i]; at < w.on[i + 1]; at++) {
+                    const int x = at - t->left, on = bits >> (7 - (at & 7)) & 1;
+                    switch (mode & 3) {
+                    case 0: put_pixel(line, t->depth, x, on ? t->fore : t->back); break;
+                    case 1: if (on) put_pixel(line, t->depth, x, t->fore); break;
+                    case 2: if (on) put_pixel(line, t->depth, x, get_pixel(line, t->depth, x) ^ t->used); break;
+                    case 3: if (on) put_pixel(line, t->depth, x, t->back); break;
+                    }
+                }
+            }
+            if (y < box[0]) box[0] = y;
+            if (y + 1 > box[2]) box[2] = y + 1;
+            if (w.on[0] < box[1]) box[1] = w.on[0];
+            if (w.on[w.n - 1] > box[3]) box[3] = w.on[w.n - 1];
+        }
+        y = next;
+    }
+    if (dr_drew && box[0] < box[2]) dr_drew(t->base, box[0] - t->top, box[1] - t->left, box[2] - t->top, box[3] - t->left);
+}
+
+/* ---- shapes a row at a time ---- */
+typedef struct { Shape *s; int n; int16_t cols[2048]; } Rows;
+
+static void rows_start(Rows *r, Shape *s) { r->s = s; r->n = 0; shape_clear(s); }
+
+static void rows_add(Rows *r, int y, const int16_t *cols, int n)       /* n = 0 ends the shape above */
+{
+    int16_t change[4096];
+    int i = 0, k = 0, c = 0;
+    while (i < r->n || k < n) {
+        if (k >= n || (i < r->n && r->cols[i] < cols[k])) change[c++] = r->cols[i++];
+        else if (i >= r->n || cols[k] < r->cols[i]) change[c++] = cols[k++];
+        else { i++; k++; }
+    }
+    shape_row(r->s, y, change, c);
+    memcpy(r->cols, cols, (size_t)n * sizeof *cols);
+    r->n = n;
+}
+
+static void rows_span(Rows *r, int y, int from, int to)
+{
+    const int16_t c[2] = { (int16_t)from, (int16_t)to };
+    rows_add(r, y, c, from < to ? 2 : 0);
+}
+
+/* a/b as a Fixed, cut off towards zero. */
+static int32_t ratio(int a, int b) { return (int32_t)((int64_t)a * 65536 / b); }
+
+/* The line's own pixels, a run of them on every row, then the pen's size added below
+ * and to the right. */
+static void line_shape(Shape *s, int h1, int v1, int h2, int v2, int pw, int ph)
+{
+    static Rows r;
+    rows_start(&r, s);
+    if (v1 > v2) { int t = v1; v1 = v2; v2 = t; t = h1; h1 = h2; h2 = t; }
+    const int rows = v2 - v1 + 1;
+    if (rows == 1 || h1 == h2) {
+        shape_rect(s, v1, h1 < h2 ? h1 : h2, v2 + ph, (h1 > h2 ? h1 : h2) + pw);
+        return;
+    }
+    if (pw <= 0 || ph <= 0) return;             /* but a straight line above needs only one of them */
+    int *left = malloc((size_t)rows * 2 * sizeof *left), *right = left + rows;
+    if (!left) return;
+    const int32_t slope = ratio(h2 - h1, v2 - v1);
+    int64_t x = ((int64_t)h1 << 16) + 0x8000 + (slope >> 1);
+    int before = h1;
+    for (int i = 0; i < rows; i++, x += slope) {
+        const int last = i == rows - 1, at = last ? h2 : (int)(x >> 16);
+        if (slope >= 65536) { left[i] = before; right[i] = last ? at + 1 : at; }
+        else if (slope < -65536) { left[i] = last ? at : at + 1; right[i] = before + 1; }
+        else { left[i] = at; right[i] = at + 1; }
+        before = at;
+    }
+    for (int y = 0; y < rows + ph - 1; y++) {
+        int from = 0x7FFF, to = -0x8000;
+        for (int i = y - ph + 1 < 0 ? 0 : y - ph + 1; i <= y && i < rows; i++) {
+            if (left[i] < from) from = left[i];
+            if (right[i] > to) to = right[i];
+        }
+        rows_span(&r, v1 + y, from, to + pw - 1);
+    }
+    rows_add(&r, v2 + ph, NULL, 0);
+    free(left);
+}
+
+/* A rectangle with the quarters of an oval at its corners; the whole of it when the oval
+ * is as large. With `spill` a flat oval may reach a little out of the rectangle, as the
+ * ROM's does on the inside of a frame. */
+static void round_shape(Shape *s, int top, int left, int bottom, int right, int ow, int oh, int spill)
+{
+    static Rows r;
+    const int w = right - left, h = bottom - top;
+    rows_start(&r, s);
+    if (w <= 0 || h <= 0) return;
+    if (ow > w) ow = w;
+    if (oh > h) oh = h;
+    if (ow < 0) ow = 0;
+    if (oh < 0) oh = 0;
+    const int odd = ow & 1;
+    const uint64_t aspect = ow ? ((uint64_t)oh << 16) / (uint64_t)ow : 0;
+    const double scale = (double)(aspect * aspect) / 4294967296.0;          /* exact: aspect has few bits */
+    int n = odd;                    /* pixels right of the middle, with a middle one */
+    for (int y = 0; y < h; y++) {
+        const int k = y < oh / 2 ? y : h - y <= (oh + 1) / 2 ? oh - (h - y) : -1;
+        if (k >= 0 && ow) {         /* distances doubled, so that they are whole */
+            const double off = 2.0 * k + 1 - oh, limit = (double)oh * oh - off * off;
+            for (;; n++) {
+                const double x = 2.0 * n + 1 - odd, inner = x > 1 ? x - 1 : 0;
+                if (!(scale * x * x < limit + 1 && scale * inner * inner < limit)) break;
+            }
+            for (; n > odd; n--) {
+                const double x = 2.0 * n - 1 - odd;
+                if (scale * x * x < limit + 1) break;
+            }
+        }
+        int cut = odd ? (n ? (ow + 1 - 2 * n) / 2 : (ow + 1) / 2) : ow / 2 - n;
+        if (cut < 0 && !spill) cut = 0;
+        rows_span(&r, top + y, left + cut, right - cut);
+    }
+    rows_add(&r, bottom, NULL, 0);
+}
+
+static int ascending(const void *a, const void *b) { return *(const int16_t *)a - *(const int16_t *)b; }
+
+static void poly_shape(Shape *s, uint32_t at)
+{
+    typedef struct { int top, bottom; int32_t slope; int64_t x; } Edge;
+    static Rows r;
+    const int points = (rd(at) - 10) / 4;
+    int top = 0x7FFF, bottom = -0x8000, edges = 0;
+    rows_start(&r, s);
+    if (points < 2) return;
+    Edge *e = malloc((size_t)points * sizeof *e);
+    if (!e) return;
+    at += 10;
+    for (int i = 0; i < points; i++) {
+        const uint32_t p = at + 4 * (uint32_t)i, q = at + 4 * (uint32_t)((i + 1) % points);
+        int v1 = rd(p), h1 = rd(p + 2), v2 = rd(q), h2 = rd(q + 2);
+        if (v1 == v2) continue;
+        if (v1 > v2) { int t = v1; v1 = v2; v2 = t; t = h1; h1 = h2; h2 = t; }
+        const int32_t slope = ratio(h2 - h1, v2 - v1);
+        e[edges++] = (Edge){ v1, v2, slope, ((int64_t)h1 << 16) + 0x8000 + (slope >> 1) + (slope > 0 && slope < 65536 ? slope : slope < -65536 ? 65536 : 0) };
+        if (v1 < top) top = v1;
+        if (v2 > bottom) bottom = v2;
+    }
+    for (int y = top; y < bottom; y++) {
+        int16_t c[2048], joined[2048];
+        int n = 0, m = 0;
+        for (int i = 0; i < edges; i++)
+            if (y >= e[i].top && y < e[i].bottom) {
+                if (n < 2048) c[n++] = (int16_t)(e[i].x >> 16);
+                e[i].x += e[i].slope;
+            }
+        qsort(c, (size_t)n, sizeof *c, ascending);
+        for (int i = 0; i < n; i++) if (m && joined[m - 1] == c[i]) m--; else joined[m++] = c[i];
+        rows_add(&r, y, joined, m);
+    }
+    rows_add(&r, bottom, NULL, 0);
+    free(e);
+}
+
+/* ---- drawing calls ---- */
+static int recording(uint32_t port) { return m68k_r32(port + PIC_SAVE) || m68k_r32(port + RGN_SAVE); }
+
+/* What a verb paints with. 0: something not done here. */
+static int brush(uint32_t port, int verb, uint32_t fill, uint8_t pat[8], int *mode)
+{
+    *mode = 0;
+    switch (verb) {
+    case FRAME: case PAINT:
+        *mode = rd(port + PN_MODE);
+        if (*mode < 8 || *mode > 15) return 0;
+        *mode -= 8;
+        return pattern(pat, pattern_at(port, PN_PAT, PN_PAT));
+    case ERASE: return pattern(pat, pattern_at(port, BK_PAT, BK_PAT));
+    case INVERT:
+        if (!(m68k_r8(HILITE_MODE) & 0x80)) return 0;
+        memcpy(pat, black, 8);
+        *mode = 2;
+        return 1;
+    default:
+        return pattern(pat, fill) && pattern_at(port, FILL_PAT, FILL_PIXPAT);
+    }
+}
+
+/* A fill leaves its pattern in the port. */
+static void keep_fill(uint32_t port, const uint8_t pat[8])
+{
+    const uint32_t to = pattern_at(port, FILL_PAT, FILL_PIXPAT);
+    for (uint32_t i = 0; i < 8; i++) m68k_w8(to + i, pat[i]);
+}
+
+static void line_to(uint32_t port, const Target *t, const uint8_t pat[8], int mode, int v, int h)
+{
+    const int v0 = rd(port + PN_LOC), h0 = rd(port + PN_LOC + 2);
+    const uint32_t poly = m68k_r32(port + POLY_SAVE);
+    wr(port + PN_LOC, v); wr(port + PN_LOC + 2, h);
+    if (poly) {
+        uint32_t at = m68k_r32(poly);
+        const uint32_t size = m68k_r16(at);
+        const int first = size == 10;
+        if (!mr_handle_resize(poly, size + (first ? 8 : 4))) return;
+        at = m68k_r32(poly);
+        m68k_w16(at, size + (first ? 8 : 4));
+        at += size;
+        if (first) { wr(at, v0); wr(at + 2, h0); at += 4; }
+        wr(at, v); wr(at + 2, h);
+    }
+    if (rd(port + PN_VIS) < 0) return;
+    line_shape(&S, h0, v0, h, v, rd(port + PN_SIZE + 2), rd(port + PN_SIZE));
+    paint(t, port, &S, pat, mode);
+}
+
+static int line_trap(uint16_t w)
+{
+    const uint32_t port = the_port();
+    Target t;
+    uint8_t pat[8];
+    int mode;
+    if (recording(port) || m68k_r32(port + GRAF_PROCS) || !target(&t, port) || !brush(port, PAINT, 0, pat, &mode)) return 0;
+    int v = pops(), h = pops();
+    if (w == 0xA892) { v += rd(port + PN_LOC); h += rd(port + PN_LOC + 2); }
+    line_to(port, &t, pat, mode, (int16_t)v, (int16_t)h);
+    return 1;
+}
+
+/* The arguments of a shape: the pattern of a fill on top, a round rectangle's oval, the
+ * shape itself. */
+static int shape_trap(uint16_t w)
+{
+    enum { RECT, ROUND, OVAL, POLY, REGION } kind;
+    int verb;
+    if (w >= 0xA8A1 && w <= 0xA8A5) { kind = RECT; verb = w - 0xA8A1; }
+    else if (w >= 0xA8B0 && w <= 0xA8B4) { kind = ROUND; verb = w - 0xA8B0; }
+    else if (w >= 0xA8B7 && w <= 0xA8BB) { kind = OVAL; verb = w - 0xA8B7; }
+    else if (w >= 0xA8C6 && w <= 0xA8CA) { kind = POLY; verb = w - 0xA8C6; }
+    else if (w >= 0xA8D2 && w <= 0xA8D6) { kind = REGION; verb = w - 0xA8D2; }
+    else return 0;
+
+    const uint32_t port = the_port(), args = SP;
+    Target t;
+    uint8_t pat[8];
+    int mode, ow = 0, oh = 0;
+    if (recording(port) || m68k_r32(port + GRAF_PROCS) || !target(&t, port)) return 0;
+    if (!brush(port, verb, verb == FILL ? m68k_r32(args) : 0, pat, &mode)) return 0;
+    if (verb == FILL) { SP += 4; keep_fill(port, pat); }
+    if (kind == ROUND) { oh = pops(); ow = pops(); }
+    const uint32_t what = pop32();
+    const int ph = rd(port + PN_SIZE), pw = rd(port + PN_SIZE + 2);
+    if (verb == FRAME && kind == POLY) {        /* leaves the pen at the last point */
+        const uint32_t at = m68k_r32(what), n = (m68k_r16(at) - 10) / 4;
+        if (n) m68k_w32(port + PN_LOC, m68k_r32(at + 10));
+        for (uint32_t i = 1; i < n; i++) line_to(port, &t, pat, mode, rd(at + 10 + 4 * i), rd(at + 12 + 4 * i));
+        return 1;
+    }
+    if (rd(port + PN_VIS) < 0) return 1;
+
+    if (kind == POLY) {
+        poly_shape(&S, m68k_r32(what));
+    } else if (kind == REGION) {
+        shape_read(&S, what);
+        if (verb == FRAME) { shape_inset(&T, &S, pw, ph); shape_combine(&Clip, &S, &T, DIFF); shape_combine(&S, &Clip, &Clip, SECT); }
+    } else {
+        const int top = rd(what), left = rd(what + 2), bottom = rd(what + 4), right = rd(what + 6);
+        if (kind == OVAL) { ow = right - left; oh = bottom - top; }
+        if (kind == RECT) shape_rect(&S, top, left, bottom, right);
+        else round_shape(&S, top, left, bottom, right, ow, oh, 0);
+        if (verb == FRAME) {
+            if (kind == RECT) shape_rect(&T, top + ph, left + pw, bottom - ph, right - pw);
+            else round_shape(&T, top + ph, left + pw, bottom - ph, right - pw, ow - 2 * pw, oh - 2 * ph, 1);
+            shape_combine(&Clip, &S, &T, DIFF);
+            shape_combine(&S, &Clip, &Clip, SECT);
+        }
+    }
+    paint(&t, port, &S, pat, mode);
+    return 1;
+}
+
+int dr_trap(uint16_t word)
+{
+    const uint16_t w = word & ~0x0400;
+    const uint32_t sp = SP, ret = m68k_r32(SP);
+    if ((w & 0xFF00) != 0xA800) return 0;
+    if (word & 0x0400) SP += 4;
+    if (!(w == 0xA891 || w == 0xA892 ? line_trap(w) : shape_trap(w))) { SP = sp; return 0; }
+    if (word & 0x0400) { SP -= 4; m68k_w32(SP, ret); }
+    return 1;
+}

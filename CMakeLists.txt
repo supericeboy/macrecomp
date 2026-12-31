@@ -19,6 +19,7 @@ add_library(macrecomp STATIC
     runtime/toolutil.c      # fixed point, strings, dates, colour conversion
     runtime/sane.c          # FP68K and Elems68K
     runtime/region.c        # regions, rectangles, points
+    runtime/draw.c          # lines and shapes in black and white or colour ports
 )
 target_compile_definitions(macrecomp PRIVATE MACRECOMP_NO_TRAP_STUB)
 target_include_directories(macrecomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

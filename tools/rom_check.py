@@ -9,7 +9,8 @@ is made from the same random input to the ROM's routine in Unicorn and to ours, 
 results, the memory written, the stack pointer and the condition codes are compared. That
 ROM does SANE on the 68040's floating-point unit, so Unicorn's model of it sets limits:
 exception flags and the quotient of a remainder are not compared, NaNs count as equal
-whatever their code, infinity is only given with its top bit set, the comp format is left
+whatever their code and so do subnormal results (the model scales them as Intel does, by
+half), infinity is only given with its top bit set, the comp format is left
 out, numbers stay within single's range when the rounding precision is reduced, and
 conversions that overflow an integer are not made (Apple's manual gives the least integer
 for them, a 68040 the nearest) or in a direction other than nearest (this ROM ignores the
@@ -243,6 +244,7 @@ def number(arena, at, stack):
     b = arena[at:at + FORMATS[f]]
     if f == 0 and len(b) == 10:
         e, m = struct.unpack(">HQ", b)
+        if not e & 0x7FFF and 0 < m < 1 << 63: return b"subnormal"
         if e & 0x7FFF == 0x7FFF: return b"NaN" if m << 1 & (1 << 64) - 1 else P(">HQ", e, 0)
     if f == 1 and b[:1] in (b"\x7f", b"\xff") and b[1] >= 0xF0 and (b[1] > 0xF0 or any(b[2:])): return b"NaN"
     if f == 2 and b[:1] in (b"\x7f", b"\xff") and b[1] >= 0x80 and (b[1] > 0x80 or any(b[2:])): return b"NaN"

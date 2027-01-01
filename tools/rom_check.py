@@ -33,7 +33,8 @@ Windows are compared on a screen in memory, with --system and --fonts: after a c
 few random windows, the list of them, their regions and every pixel have to be the same.
 Menus likewise, except for the two that the system adds to the bar; while the mouse is down
 the screen is compared just before the button goes up as well. Dialogs are compared at every
-event they ask for; TextEdit and whatever else is not ours is the ROM's on both sides.
+event they ask for; what is not ours is the ROM's on both sides.
+Lists are compared with the System file's package, text being edited with the ROM's TextEdit.
 
 Needs a C compiler and `pip install unicorn`.
 """
@@ -274,7 +275,7 @@ void mr_pointer_dispose(uint32_t p) { if (other) ask(0xA01F, 0, p, 0); }
 int mr_window_style(uint32_t d) { (void)d; return 0; } int mr_menu_is_standard(uint32_t d) { (void)d; return 1; }
 uint32_t scroll_bars; int mr_control_style(uint32_t d) { return (d & 0xFFFFFF) == scroll_bars; }
 void mr_front_changed(void) {} void mr_window_closed(uint32_t w) { (void)w; } void mr_call(uint32_t p) { if (other) { other_call(p); if (gave_up) longjmp(out, 1); } }
-int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t), mm_trap(uint16_t), cm_trap(uint16_t), dm_trap(uint16_t), lm_trap(uint16_t);
+int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t), mm_trap(uint16_t), cm_trap(uint16_t), dm_trap(uint16_t), lm_trap(uint16_t), te_trap(uint16_t);
 int toolbox_missing, mouse_points[64][2], mouse_moves, mouse_at, mouse_seen; unsigned char mouse_screen[1024 * 480];
 static void open_port(int colour)
 {
@@ -302,7 +303,7 @@ static void open_port(int colour)
 }
 void mr_toolbox(uint16_t w)
 {
-    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w)) return;
+    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w) || te_trap(w)) return;
     if (other) { other(w); if (gave_up) longjmp(out, 1); return; }
     switch (w) {
     case 0xA86F: open_port(0); return;
@@ -316,7 +317,7 @@ void mr_toolbox(uint16_t w)
     default: if (!toolbox_missing) toolbox_missing = w; 
     }
 }
-int tried(int w) { gave_up = 0; if (setjmp(out)) return 0; return tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w); }
+int tried(int w) { gave_up = 0; if (setjmp(out)) return 0; return tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w) || te_trap(w); }
 """
 
 
@@ -343,7 +344,7 @@ class Ours:
                     "uint32_t mr_palette(uint32_t w){ (void)w; return palette; } int mr_palette_index(uint32_t p,int i){ return p==palette ? slots[i] : -1; } void mr_device_changed(void){ changed++; }\n"
                     + HOST)
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", f'-DMACRECOMP_HOST="{host}"', "-I" + ROOT + "/include", src,
-                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", ROOT + "/runtime/menu.c", ROOT + "/runtime/control.c", ROOT + "/runtime/dialogs.c", ROOT + "/runtime/lists.c", "-lm", "-o", lib], check=True)
+                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", ROOT + "/runtime/menu.c", ROOT + "/runtime/control.c", ROOT + "/runtime/dialogs.c", ROOT + "/runtime/lists.c", ROOT + "/runtime/tedit.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
         self.lib.state.restype = ctypes.POINTER(State)
         self.s, self.mac = self.lib.state().contents, mac
@@ -2062,6 +2063,141 @@ def lists(mac, ours, r, n, only, ready, system, files):
     return failed
 
 
+class Edits(Lists):
+    """A window with one edit record, with or without styles, and the ROM's on the other side."""
+    TEXTS = (b"", b"Hello there my friend", b"One\rTwo\r\rThree", b"A longer text with many words in it, that has to be broken into lines again and again.", b"word", b"ends with a return\r", b"  lead and trail  ", b"Averyverylongwordindeedthatdoesnotfitanywhere at all", b"a b c d e f g h i j k l m n o p q r s t u v w x y z")
+
+    def see(self, peek):
+        long_ = lambda a: struct.unpack(">I", peek(a & 0xFFFFFF, 4))[0]
+        word = lambda a, n=1: struct.unpack(f">{n}h", peek(a & 0xFFFFFF, 2 * n))
+        out = Windows.see(self, peek)
+        out["port"] = long_(long_(self.mac.a5))
+        out["pen"] = peek(self.AT + 52, 6), peek(self.AT + 68, 8), peek(self.AT + 80, 8)
+        out["scrap"] = (lambda n: (n, peek(long_(long_(0xAB4)), n)))(word(0xAB0)[0])
+        if self.quiet: return out
+        h = self.made_now.pop(0) if self.made_now else self.te
+        q = long_(h)
+        n, lines = word(q + 60)[0], word(q + 94)[0]
+        out["edit"] = v = dict(dest=word(q, 4), view=word(q + 8, 4), lh=word(q + 24, 2), sel=word(q + 32, 2), active=peek(q + 36, 1)[0] != 0, just=word(q + 58), cr=word(q + 72), font=word(q + 74, 4) if word(q + 80)[0] >= 0 else word(q + 78, 2), text=peek(long_(long_(q + 62)), min(n, 3000)), lines=word(q + 96, lines + 1))
+        if word(q + 80)[0] < 0:
+            s = long_(long_(q + 74)); runs, styles = word(s, 2)
+            table, null = long_(long_(s + 4)), long_(long_(s + 16))
+            at = [word(s + 20 + 4 * i, 2) for i in range(min(runs, 60) + 1)]
+            runs = [(a, None if b < 0 else peek(table + 18 * b + 2, 16)) for a, b in at]
+            v["runs"] = [q for q, was in zip(runs, [(0, 0)] + runs) if q[1] != was[1]]          # the ROM may leave neighbours of one style
+            v["heights"] = word(long_(long_(s + 8)), 2 * lines + 2)
+            k = long_(long_(null + 4)); m = word(k)[0]
+            v["next"] = peek(k + 10, 12) if m else None
+        return out
+
+    def call(self, w, args=b"", arena=b"", ret=0):
+        x = self.mac.call(w, args, arena, ret=ret)
+        if x is None: self.mac.failed = self.mac.bad or "?"
+        return x
+
+    def style(self, r):
+        return P(">hBBh3H", 3, r.choice((0, 1, 2, 4, 0, 3)), 0, r.choice((9, 12, 12, 24)), *r.choice(((0, 0, 0), (0xFFFF, 0, 0), (0, 0, 0xFFFF))))
+
+    def made(self, r):
+        t, l, h, w = r.randrange(5, 150), r.randrange(5, 200), r.choice((16, 32, 48, 70, 120)), r.choice((60, 100, 140, 200, 250))
+        view = t, l, t + h, l + w
+        dest = view if r.random() < .6 else (t + r.randrange(-40, 10), l + r.randrange(-8, 9), t + h + r.randrange(0, 50), l + w + r.randrange(-20, 20))
+        return P(">II", ARENA, ARENA + 8), P(">8h", *view, *dest)
+
+    def setup(self, r, n=None):
+        self.window(r); self.mac.failed = None; call = self.call
+        self.styled = r.random() < .5
+        if self.styled: self.mac.u.mem_write(self.AT + 68, P(">4h", 3, 0, 1, r.choice((9, 12))))         # of sizes that are there
+        x = call(0xA83E if self.styled else 0xA9D2, *self.made(r), ret=4)
+        if x is None: return False
+        self.te = struct.unpack(">I", x["out"][:4])[0]; one = P(">I", self.te)
+        self.mac.u.mem_write(0xC50A00, b"\x70\x01\x4e\x75"); self.mac.u.mem_write(self.at(self.te) + 42, P(">I", 0xC50A00))      # a clikLoop that does nothing
+        if r.random() < .25: call(0xA9DF, one + P(">h", r.choice((1, -1, -2))))
+        text = r.choice(self.TEXTS); self.len = len(text)
+        call(0xA9CF, P(">III", self.te, len(text), ARENA), text)
+        if self.styled:
+            for _ in range(r.choice((0, 1, 2, 3))):
+                call(0xA9D1, P(">III", self.te, *sorted((r.randrange(len(text) + 1), r.randrange(len(text) + 1)), reverse=True)))
+                call(0xA83D, P(">hIHIh", 1, self.te, 256, ARENA, 15), self.style(r))
+        if r.random() < .8: call(0xA9D8, one)
+        a = r.randrange(len(text) + 1); b = a if r.random() < .5 else r.randrange(a, len(text) + 1)
+        call(0xA9D1, P(">III", self.te, b, a))
+        if r.random() < .3: call(0xA813, one + P(">H", 256))
+        call(0xA8A3, P(">I", self.AT + 16)); call(0xA9D3, one + P(">I", self.AT + 16))
+        if r.random() < .3: call(0xA9DA, one)
+        if r.random() < .2: call(0xA873, P(">I", self.long(0x9DE)))
+        return not self.mac.failed
+
+
+def edits(mac, ours, r, n, only, ready, system, files):
+    names = ("TENew", "TEStyleNew", "TEDispose", "TESetText", "TEGetText", "TECalText", "TESetSelect", "TEUpdate", "TEActivate", "TEDeactivate", "TEIdle", "TEClick", "TEKey", "TECopy", "TECut", "TEPaste", "TEDelete", "TEInsert", "TESetJust", "TEScroll", "TEPinScroll",
+             "TESelView", "TEAutoView", "TEGetOffset", "TESetStyle", "TEGetStyle", "TEGetPoint", "TEGetHeight", "TEContinuousStyle", "TEStyleInsert", "TEStylePaste")
+    if not system or not ready or (only and not set(only) & set(names)): return 0
+    mac.limit = 100000000
+    given = Resources(mac, system, lambda kind, rid: kind in (b"WDEF", b"CDEF", b"wctb", b"cctb", b"PAT ", b"itl2", b"itl4", b"itlb", b"itl0", b"KCHR") or (kind in (b"pmap", b"pixs", b"clut") and rid < 0))
+    before = bytes(mac.mem[:0x1000000])
+    d, failed = Edits(mac, ours, ready, given, files), 0
+    h = mac.call(0xA122, d0=0)["a0"]; mac.u.mem_write(0x960, P(">IIhhI", 0, h, 1, 1, 0)); mac.u.mem_write(0xAB0, P(">II", 0, mac.call(0xA122, d0=0)["a0"])); d.clean = bytes(mac.mem[:0x1000000])       # an empty desk scrap, in memory
+    for i, k in enumerate([k for k in given.have if k[0] in (b"WDEF", b"CDEF", b"cctb")]): ours.lib.add_font(160 + i, struct.unpack(">I", k[0])[0], k[1], given.have[k])
+    for name in names:
+        if only and name not in only: continue
+        bad = ran = 0
+        first = ""
+        for _ in range(n):
+            if not d.setup(r): first = first or f"ROM: {mac.failed}"; continue
+            one, ret, arena, more, out = P(">I", d.te), 0, b"", {}, P(">I", ARENA + 128)
+            view = struct.unpack(">4h", mac.u.mem_read(d.at(d.te) + 8, 8))
+            a, b = sorted((r.randrange(d.len + 1), r.randrange(d.len + 1)))
+            text = r.choice((b"x", b"some new words", b"two\rlines", b" ", b"\r", b""))
+            styles = P(">h", 2) + P(">Ihh", 0, 12, 10) + P(">hBBh3H", 3, 1, 0, 9, 0, 0, 0) + P(">Ihh", 2, 29, 22) + P(">hBBh3H", 3, 0, 0, 24, 0xFFFF, 0, 0)
+            inside = (r.randrange(view[0], view[2]), r.randrange(view[1], view[3])) if r.random() < .9 else (r.randrange(0, 300), r.randrange(0, 400))
+            plain = {"TEDispose": 0xA9CD, "TECalText": 0xA9D0, "TEActivate": 0xA9D8, "TEDeactivate": 0xA9D9, "TEIdle": 0xA9DA, "TECopy": 0xA9D5, "TECut": 0xA9D6, "TEPaste": 0xA9DB, "TEDelete": 0xA9D7, "TESelView": 0xA811}.get(name)
+            if name == "TEPaste": d.call(0xA9D5, one); d.call(0xA9D1, P(">III", d.te, b, a))
+            if name in ("TEStylePaste",): d.call(0xA9D5, one); d.call(0xA9D1, P(">III", d.te, b, a))
+            if plain: call = plain, one
+            elif name in ("TENew", "TEStyleNew"): d.window(r); (args, arena), ret = d.made(r), 4; call, more = (0xA9D2 if name == "TENew" else 0xA83E, args), dict(handle=True)
+            elif name == "TESetText": arena = r.choice(d.TEXTS); call = 0xA9CF, P(">III", d.te, len(arena), ARENA)
+            elif name == "TEGetText": call, ret = (0xA9CB, one), 4
+            elif name == "TESetSelect": call = 0xA9D1, P(">III", d.te, *r.choice(((b, a), (b, a), (32767, 0), (a, b), (a, a))))
+            elif name == "TEUpdate": d.call(0xA8A3, P(">I", d.AT + 16)); call, arena = (0xA9D3, one + P(">I", ARENA)), P(">4h", *view)
+            elif name == "TEClick":
+                d.call(0xA9D8, one)
+                path = [inside] * 2
+                for _ in range(r.choice((0, 0, 1, 2))): path += [(path[-1][0] + r.randrange(-20, 21), path[-1][1] + r.randrange(-60, 61))] * r.choice((1, 2))
+                if r.random() < .4: d.mac.script[:] = [(inside[0] + 40, inside[1] + 20)]; d.call(0xA9D4, one + P(">Hhh", 0, *inside))
+                call, more = (0xA9D4, one + P(">Hhh", r.choice((0, 0, 0, 256)), *inside)), dict(script=[(y + 40, x + 20) for y, x in path])
+            elif name == "TEKey": call = 0xA9DC, one + P(">H", r.choice((97, 97, 32, 13, 8, 8, 28, 29, 30, 31, 200) if mac.u.mem_read(d.at(d.te) + 36, 1)[0] else (97, 32, 13, 8)))
+            elif name == "TEInsert": call, arena = (0xA9DE, P(">III", d.te, len(text), ARENA)), text
+            elif name == "TESetJust": call = 0xA9DF, one + P(">h", r.choice((0, 1, -1, -2)))
+            elif name in ("TEScroll", "TEPinScroll"): call = 0xA9DD if name == "TEScroll" else 0xA812, one + P(">hh", r.choice((0, 16, -16, -40, 50, -400, 7)), r.choice((0, 0, 0, 5, -12)))
+            elif name == "TEAutoView": call = 0xA813, one + P(">H", r.choice((0, 256)))
+            elif name == "TEGetOffset": call, ret = (0xA83C, one + P(">hh", *inside)), 2
+            elif name == "TESetStyle": call, arena = (0xA83D, P(">hIHIh", 1, d.te, r.choice((0, 256, 256)), ARENA, r.choice((15, 1, 2, 4, 8, 32 + 2, 16, 3, 2)))), d.style(r)
+            elif name == "TEGetStyle": call = 0xA83D, P(">hIIIIh", 3, d.te, ARENA + 128, ARENA + 130, ARENA + 132, r.randrange(d.len + 1))
+            elif name == "TEGetPoint": call, ret = (0xA83D, P(">hIh", 8, d.te, r.randrange(d.len + 1))), 4
+            elif name == "TEGetHeight": call, ret = (0xA83D, P(">hIII", 9, d.te, *r.choice(((0, 99), (1, 99), (1, 2), (2, 2), (1, 1), (0, 0), (2, 3), (32767, 0), (3, 1), (2, 0), (99, 2))))), 4
+            elif name == "TEContinuousStyle": call, arena, ret, more = (0xA83D, P(">hIII", 10, d.te, ARENA + 132, ARENA + 128)), bytes(128) + P(">h", r.choice((15, 1, 2, 4, 8))), 2, dict(half=True)
+            elif name == "TEStyleInsert": call, arena = (0xA83D, P(">hIIII", 7, d.te, r.choice((0, ARENA + 64)) if len(text) > 2 else 0, len(text), ARENA)), text
+            elif name == "TEStylePaste": call = 0xA83D, P(">hI", 0, d.te)
+            elif name == "TENumStyles": call, ret = (0xA83D, P(">hIII", 13, d.te, b, a)), 4
+            if name == "TEStyleInsert" and len(text) > 2 and struct.unpack(">I", call[1][6:10])[0]:
+                h = mac.call(0xA122, d0=len(styles))["a0"]; mac.u.mem_write(d.at(h), styles); call = 0xA83D, P(">hIIII", 7, d.te, h, len(text), ARENA)
+            if not d.styled and name in ("TEGetStyle", "TEContinuousStyle", "TENumStyles", "TESetStyle"): continue
+            d.quiet, d.fresh, d.made_now = name == "TEDispose", ret == 4 and "New" in name, ()
+            said = d.compare(*call, arena, ret=ret, **more)
+            ran += 1
+            if said:
+                bad += 1
+                if os.environ.get("SHOTS") and hasattr(d, "shots"): open(f"{os.environ['SHOTS']}/{name}{bad}.raw", "wb").write(d.before + b"".join(d.shots))
+                if os.environ.get("EACH") and bad < 5: print("   ", said[:700], "|", call[1].hex(), "styled" if d.styled else "")
+                if not first or len(said) < len(first) - 60: first = f"{said}  [{call[1].hex()} {'styled' if d.styled else ''} arena {arena[:24]} {more}]"
+        failed += bool(bad or not ran)
+        print(f"{name:16} {ran - bad}/{ran}" + (f"  {first[:900]}" if bad or not ran else ""), flush=True)
+    ctypes.memmove(mac.mem, before, len(before)); mac.u.ctl_flush_tb()
+    mac.limit = Mac.limit
+    return failed
+
+
 def box_of(r):
     t, l = r.randrange(-20, 200), r.randrange(-20, 300)
     return t, l, t + r.randrange(-1, 150), l + r.randrange(-1, 150)
@@ -2112,6 +2248,7 @@ def main():
         failed += controls(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system)
         failed += dialogs(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
         failed += lists(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
+        failed += edits(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
         failed += regions(mac, ours, random.Random(a.seed), a.n, a.only)
         failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += colours(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)

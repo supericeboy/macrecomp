@@ -165,7 +165,12 @@ static int entry_pixel(int i, uint32_t *pixel, Colour *colour)
     const uint32_t palette = mr_palette(0), table = cl_device_table();
     if (!palette || !table || i < 0 || i >= (int)m68k_r16(m68k_r32(palette))) return 0;
     const uint32_t entry = palette_entry(palette, i);
-    const int usage = (int)m68k_r16(entry + 6) & 0x7FFF, own = mr_palette_index(palette, i);
+    int usage = (int)m68k_r16(entry + 6) & 0x7FFF;
+    const int own = mr_palette_index(palette, i), depth = (int)m68k_r16(device_map() + 32);
+    /* Bits 8 to 13 bar an entry from screens of 2, 4 and 8 bits, grey and colour each. */
+    const int coloured = (int)m68k_r16(m68k_r32(m68k_r32(THE_DEVICE)) + 20) & 1;
+    if (depth >= 2 && usage & (0x100 << ((depth == 2 ? 0 : depth == 4 ? 2 : 4) + coloured))) return 0;
+    usage &= ~0x3F00;
     if (usage & ~(TOLERANT | ANIMATED | EXPLICIT)) return 0;
     if (usage == (EXPLICIT | TOLERANT)) return 0;
     if ((usage & ANIMATED) && own < 0) return 0;

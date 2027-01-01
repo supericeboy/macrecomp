@@ -737,7 +737,7 @@ def palettes(mac, ours, r, n, only):
                 ctypes.memmove(mac.mem, clean, len(clean)); u.ctl_flush_tb()
                 d.fresh = clean
                 usages = [r.choice((0, 2, 4, 4, 8, 12)) for _ in range(COUNT)]
-                u.mem_write(d.at(pal) + 16, b"".join(P(">3Hhhhi", *colour(r, d), v, r.choice((0, 0, 3000)), 0, 0) for v in usages))
+                u.mem_write(d.at(pal) + 16, b"".join(P(">3Hhhhi", *colour(r, d), v | r.choice((0, 0, 0x1500, 0x0F00, r.randrange(32) << 8)), r.choice((0, 0, 3000)), 0, 0) for v in usages))
                 mac.call(0xAA94, P(">I", WINDOW)); mac.call(0xA873, P(">I", WINDOW))
                 slots = []
                 for i in range(COUNT):

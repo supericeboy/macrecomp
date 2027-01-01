@@ -108,12 +108,25 @@ static int far_from(Colour a, Colour b)
     return r > g ? (r > bl ? r : bl) : g > bl ? g : bl;
 }
 
+int cl_exact;
+
 uint32_t cl_pixel(Colour c)
 {
     const uint32_t table = cl_device_table();
     if (!table) {
         if (m68k_r16(device_map() + 32) == 16) return (uint32_t)(c.red >> 11) << 10 | (uint32_t)(c.green >> 11) << 5 | c.blue >> 11;
         return (uint32_t)(c.red >> 8) << 16 | (uint32_t)(c.green >> 8) << 8 | c.blue >> 8;
+    }
+    if (cl_exact) {
+        const int last = (int)m68k_r16(table + 6);
+        int best = 0, distance = 0x40000;
+        for (int i = 0; i <= last && distance; i++) {
+            const uint32_t entry = table + 8 + 8 * (uint32_t)i;
+            const Colour e = cl_read(entry + 2);
+            const int d = abs(e.red - c.red) + abs(e.green - c.green) + abs(e.blue - c.blue);
+            if (d < distance && !(m68k_r16(entry) & RESERVED)) { distance = d; best = i; }
+        }
+        return (uint32_t)best;
     }
     need_inverse(table);
     const int first = Inverse.cell[cell_of(c, Inverse.bits)];

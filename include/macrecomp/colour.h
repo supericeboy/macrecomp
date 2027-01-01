@@ -12,6 +12,8 @@ typedef struct { uint16_t red, green, blue; } Colour;
 
 Colour   cl_read(uint32_t at);                  /* an RGBColor in guest memory */
 uint32_t cl_pixel(Colour c);                    /* what TheGDevice shows it as */
+extern int cl_exact;                            /* set: always the nearest entry; else, as on a Mac, by an
+                                                   inverse table, which depends on where in the table colours are */
 Colour   cl_colour(uint32_t pixel);             /* and back */
 uint32_t cl_device_table(void);                 /* TheGDevice's colour table, 0 if it has none */
 

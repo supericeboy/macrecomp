@@ -29,6 +29,9 @@ Drawing is compared pixel by pixel: the ROM draws into a bitmap in memory, in an
 colour port of any depth with random regions, pen, patterns and colours, and so do we from
 a copy of the same memory. The top bit of a 16-bit pixel is not compared.
 
+Windows are compared on a screen in memory, with --system and --fonts: after a call on a
+few random windows, the list of them, their regions and every pixel have to be the same.
+
 Needs a C compiler and `pip install unicorn`.
 """
 import argparse
@@ -115,6 +118,7 @@ class Mac:
     def vec(s,w):
         a=0xE00+4*(w&0x3FF) if w&0x800 else 0x400+4*(w&0xFF)
         return struct.unpack('>I',s.u.mem_read(a,4))[0]
+    limit=2000000
     def call(s,w,stack=b'',arena=b'',d0=0,d1=0,a0=0,a1=0,ret=0,fpstate=None,low=()):
         u=s.u; s.bad=None
         u.mem_write(ARENA,arena.ljust(0x400,b'\0'))
@@ -122,7 +126,7 @@ class Mac:
         sp=STACK-len(stack)-ret; u.mem_write(sp,stack+b'\x5a'*ret); sp-=4; u.mem_write(sp,struct.pack('>I',STOP))
         for r,v in ((UC_M68K_REG_SR,0x2000),(UC_M68K_REG_A7,sp),(UC_M68K_REG_A5,s.a5),(UC_M68K_REG_D0,d0),(UC_M68K_REG_D1,w if not w&0x800 else d1),(UC_M68K_REG_A0,a0),(UC_M68K_REG_A1,a1)): u.reg_write(r,v&0xFFFFFFFF)
         for i in range(2,8): u.reg_write(UC_M68K_REG_D0+i,0xD0D0D000+i)
-        try: u.emu_start(s.vec(w),STOP,count=2000000)
+        try: u.emu_start(s.vec(w),STOP,count=s.limit)
         except UcError as e: s.bad=s.bad or str(e)
         if s.bad or u.reg_read(UC_M68K_REG_PC)!=STOP: return None
         e=u.reg_read(UC_M68K_REG_A7)
@@ -188,10 +192,98 @@ class Fonts:
         return h
 
 
+class Resources:
+    """Resources of the System file in the ROM's heap, given in place of its Resource Manager's."""
+    def __init__(self, mac, system, wanted):
+        import macresources
+        self.data = {(bytes(q.type), q.id): bytes(q.data) for q in macresources.parse_file(open(system, "rb").read())}
+        self.have, self.asked, entry = {}, set(), mac.vec(0xA9A0)
+        for k, v in self.data.items():
+            if wanted(*k):
+                h = mac.call(0xA122, d0=len(v))["a0"]
+                mac.u.mem_write(struct.unpack(">I", mac.u.mem_read(h, 4))[0] & 0xFFFFFF, v)
+                self.have[k] = h
+
+        def hook(u, a, n, _):
+            sp = u.reg_read(UC_M68K_REG_A7)
+            rid, kind = struct.unpack(">h4s", u.mem_read(sp + 4, 6))
+            self.asked.add((kind, rid))
+            if (kind, rid) not in self.have: return
+            back = struct.unpack(">I", u.mem_read(sp, 4))[0]
+            u.mem_write(sp + 10, P(">I", self.have[kind, rid])); u.mem_write(0xA60, bytes(2))
+            u.reg_write(UC_M68K_REG_A7, sp + 10); u.reg_write(UC_M68K_REG_PC, back)
+        mac.u.hook_add(UC_HOOK_CODE, hook, begin=entry, end=entry)
+
+
 class State(ctypes.Structure):
     _fields_ = [("d", ctypes.c_uint32 * 8), ("a", ctypes.c_uint32 * 8), ("pc", ctypes.c_uint32), ("x", ctypes.c_int),
                 ("n", ctypes.c_int), ("z", ctypes.c_int), ("v", ctypes.c_int), ("c", ctypes.c_int),
                 ("mem", ctypes.c_void_p), ("memsize", ctypes.c_uint32)]
+
+
+# The Memory Manager and the rest of the Toolbox that our routines call.
+HOST = r"""
+static int busy[64], last; static uint32_t big, big_size;
+static uint32_t block(void) { for (int i = 1; i <= 64; i++) { int k = (last + i) % 64; if (!busy[k]) { busy[last = k] = 1; return k; } } last = (last + 1) % 64; return last; }
+void handles_reset(void) { for (int i = 0; i < 64; i++) busy[i] = 0; }
+uint32_t mr_handle_new(uint32_t n) { (void)n; uint32_t k = block(), h = 0xD00000 + 4 * k; m68k_w32(h, 0xD01000 + 0x8000 * k); return h; }
+int mr_handle_resize(uint32_t h, uint32_t n)
+{
+    if (h && (h & 0xFFFFFF) < 0xD00000) {
+        uint32_t to = 0xD01000 + 0x8000 * block(), at = m68k_r32(h);
+        for (uint32_t i = 0; i < n; i += 2) m68k_w16(to + i, m68k_r16(at + i));
+        m68k_w32(h, to);
+    }
+    return h && n <= 0x8000;
+}
+void mr_handle_dispose(uint32_t h) { if (h >= 0xD00000 && h < 0xD00100) busy[(h - 0xD00000) / 4] = 0; }
+void set_size(uint32_t h, uint32_t n) { big = h; big_size = n; }
+uint32_t mr_handle_size(uint32_t h) { return h == big ? big_size : 8; }
+uint32_t mr_pointer_new(uint32_t n) { (void)n; return 0xF80000; }
+void mr_pointer_dispose(uint32_t p) { (void)p; }
+int mr_window_style(uint32_t d) { (void)d; return 0; }
+void mr_front_changed(void) {} void mr_window_closed(uint32_t w) { (void)w; } void mr_call(uint32_t p) { (void)p; }
+int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t);
+int toolbox_missing, mouse_points[64][2], mouse_moves, mouse_at;
+static void open_port(int colour)
+{
+    const uint32_t p = m68k_r32(SP), map = m68k_r32(m68k_r32(m68k_r32(m68k_r32(0x8A4)) + 22)); SP += 4;
+    for (uint32_t i = 0; i < 108; i += 2) m68k_w16(p + i, 0);
+    for (uint32_t i = 0; i < 8; i += 2) m68k_w16(p + 16 + i, m68k_r16(map + 6 + i));
+    for (uint32_t k = 24; k < 32; k += 4) {
+        const uint32_t h = mr_handle_new(10), at = m68k_r32(h); m68k_w32(p + k, h); m68k_w16(at, 10);
+        for (uint32_t i = 0; i < 8; i += 2) m68k_w16(at + 2 + i, k == 24 ? m68k_r16(map + 6 + i) : i < 4 ? 0x8001 : 0x7FFF);
+    }
+    m68k_w32(p + 52, 0x00010001); m68k_w16(p + 56, 8); m68k_w16(p + 72, 1);
+    if (colour) {
+        const uint32_t h = mr_handle_new(50); for (uint32_t i = 0; i < 50; i += 2) m68k_w16(m68k_r32(h) + i, m68k_r16(map + i));
+        m68k_w32(p + 2, h); m68k_w16(p + 6, 0xC000); m68k_w16(p + 14, 0x8000); m68k_w32(p + 80, 255);
+        for (uint32_t i = 0; i < 6; i += 2) m68k_w16(p + 42 + i, 0xFFFF);
+        const uint32_t from = m68k_r32(0xD2C);          /* patterns as in the Window Manager's port */
+        for (int k = 0; k < 3; k++) m68k_w32(p + (uint32_t[]){ 32, 58, 62 }[k], m68k_r32(from + (uint32_t[]){ 32, 58, 62 }[k]));
+    }
+    else {
+        m68k_w32(p + 2, m68k_r32(map)); m68k_w16(p + 6, m68k_r16(map + 4) & 0x3FFF); for (uint32_t i = 0; i < 8; i += 2) m68k_w16(p + 8 + i, m68k_r16(map + 6 + i));
+        for (uint32_t i = 0; i < 8; i++) { m68k_w8(p + 40 + i, 255); m68k_w8(p + 58 + i, 255); }
+        m68k_w32(p + 80, 33); m68k_w32(p + 84, 30);
+    }
+    m68k_w32(m68k_r32(M.a[5]), p);
+}
+void mr_toolbox(uint16_t w)
+{
+    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w)) return;
+    switch (w) {
+    case 0xA86F: open_port(0); return;
+    case 0xAA00: open_port(1); return;
+    case 0xA87D: case 0xA956: case 0xA8F5: SP += 4; return;
+    case 0xA972: { const uint32_t at = m68k_r32(SP), p = m68k_r32(m68k_r32(M.a[5])), b = m68k_r16(p + 6) & 0x8000 ? m68k_r32(m68k_r32(p + 2)) + 6 : p + 8; SP += 4;
+        m68k_w16(at, mouse_points[mouse_at][0] + m68k_r16(b)); m68k_w16(at + 2, mouse_points[mouse_at][1] + m68k_r16(b + 2)); return; }
+    case 0xA973: case 0xA977: m68k_w8(SP, mouse_at + 1 < mouse_moves); if (mouse_at + 1 < mouse_moves) mouse_at++; return;
+    case 0xAA92: SP += 2; m68k_w32(SP, 0); return;
+    default: if (!toolbox_missing) toolbox_missing = w; 
+    }
+}
+"""
 
 
 class Ours:
@@ -200,10 +292,11 @@ class Ours:
         host = os.path.join(tmp, "host.h")
         with open(host, "w") as f:      # 24-bit addresses: the byte above holds a master pointer's flags
             f.write("typedef void (*m68k_fn)(void);\n"
-                    "static inline uint32_t m68k_r8(uint32_t a){ return M.mem[a & 0xFFFFFF]; }\n"
+                    "static inline uint32_t m68k_at(uint32_t a){ return a>>24==0xFC ? 0xC00000 | (a & 0xFFFFF) : a>>24==0xF9 ? 0xC80000 + (a & 0x7FFFF) : a & 0xFFFFFF; }\n"     # slot C again
+                    "static inline uint32_t m68k_r8(uint32_t a){ return M.mem[m68k_at(a)]; }\n"
                     "static inline uint32_t m68k_r16(uint32_t a){ return m68k_r8(a)<<8 | m68k_r8(a+1); }\n"
                     "static inline uint32_t m68k_r32(uint32_t a){ return m68k_r16(a)<<16 | m68k_r16(a+2); }\n"
-                    "static inline void m68k_w8(uint32_t a,uint32_t v){ M.mem[a & 0xFFFFFF]=(uint8_t)v; }\n"
+                    "static inline void m68k_w8(uint32_t a,uint32_t v){ M.mem[m68k_at(a)]=(uint8_t)v; }\n"
                     "static inline void m68k_w16(uint32_t a,uint32_t v){ m68k_w8(a,v>>8); m68k_w8(a+1,v); }\n"
                     "static inline void m68k_w32(uint32_t a,uint32_t v){ m68k_w16(a,v>>16); m68k_w16(a+2,v); }\n")
         with open(src, "w") as f:
@@ -214,11 +307,9 @@ class Ours:
                     "uint32_t mr_resource(uint32_t t,int id){ for (int i=0;i<256;i++) if (fonts[i][0]==t && fonts[i][1]==(uint32_t)id) return fonts[i][2]; return 0; }\n"
                     "static uint32_t palette; static int slots[256], changed; void set_palette(uint32_t p,int *s,int n){ palette=p; for(int i=0;i<n;i++) slots[i]=s[i]; }\n"
                     "uint32_t mr_palette(uint32_t w){ (void)w; return palette; } int mr_palette_index(uint32_t p,int i){ return p==palette ? slots[i] : -1; } void mr_device_changed(void){ changed++; }\n"
-                    "static int used; uint32_t mr_handle_new(uint32_t n){ (void)n; uint32_t h=0xD00000+4*used; m68k_w32(h,0xD01000+0x8000*(used++%64)); return h; }\n"
-                    "int mr_handle_resize(uint32_t h,uint32_t n){ if (h && h<0xD00000) { uint32_t to=0xD01000+0x8000*(used++%64), at=m68k_r32(h);"
-                    "    for (uint32_t i=0;i<n;i+=2) m68k_w16(to+i,m68k_r16(at+i)); m68k_w32(h,to); } return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; } static uint32_t big, big_size; void set_size(uint32_t h,uint32_t n){ big=h; big_size=n; } uint32_t mr_handle_size(uint32_t h){ return h==big ? big_size : 8; }\n")
+                    + HOST)
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", f'-DMACRECOMP_HOST="{host}"', "-I" + ROOT + "/include", src,
-                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", "-lm", "-o", lib], check=True)
+                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
         self.lib.state.restype = ctypes.POINTER(State)
         self.s, self.mac = self.lib.state().contents, mac
@@ -237,7 +328,7 @@ class Ours:
         for i in range(8): s.d[i], s.a[i] = 0xD0D0D000 + i, 0
         s.d[0], s.a[0], s.a[1], s.a[5], s.a[7] = d0 & 0xFFFFFFFF, a0, a1, self.mac.a5, sp
         s.x = s.n = s.z = s.v = s.c = 0
-        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w) and not self.lib.dr_trap(w) and not self.lib.cl_trap(w) and not self.lib.tx_trap(w): return None
+        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w) and not self.lib.dr_trap(w) and not self.lib.cl_trap(w) and not self.lib.tx_trap(w) and not self.lib.wm_trap(w): return None
         e = s.a[7]
         return dict(sp=e - sp, out=self.peek(e, max(0, STACK - e)), arena=self.peek(ARENA, 0x400), d0=s.d[0], a0=s.a[0],
                     ccr=s.x << 4 | s.n << 3 | s.z << 2 | s.v << 1 | s.c)
@@ -883,11 +974,9 @@ def pictures(mac, ours, r, n, only):
 TEXT_FONTS = [(0, 12), (3, 9), (3, 10), (3, 12), (3, 24), (4, 9), (20, 10), (20, 12), (20, 18), (20, 24), (21, 14), (22, 12), (23, 12)]
 
 
-def texts(mac, ours, r, n, only, folder):
+def texts(mac, ours, r, n, only, fonts):
     names = {"StringWidth": (0xA88C, 2), "CharWidth": (0xA88D, 2), "TextWidth": (0xA886, 2), "GetFontInfo": (0xA88B, 0), "DrawChar": (0xA883, 0), "DrawString": (0xA884, 0), "DrawText": (0xA885, 0)}
-    if not folder or (only and not set(only) & set(names)): return 0
-    fonts = Fonts(mac, folder, set(TEXT_FONTS))
-    for i, ((kind, rid), h) in enumerate(fonts.have.items()): ours.lib.add_font(i, struct.unpack(">I", kind)[0], rid, h)
+    if not fonts or (only and not set(only) & set(names)): return 0
     d, failed = Drawing(mac, ours), 0
     mac.call(0xA873, P(">I", d.COLOUR))
     for family in (20, 21, 20):         # until the last family used is one of ours
@@ -918,6 +1007,261 @@ def texts(mac, ours, r, n, only, folder):
             failed += good != ran
             print(f"{name + ' ' + k:24} {good}/{ran}" + (f"  {first[k][:420]}" if good != ran else ""))
     return failed
+
+
+class Windows:
+    """Windows of the standard kinds on a screen that is in the memory both sides have."""
+    SCREEN, ROW, H, W, AT = 0xC81000, 1024, 480, 640, 0xC51000        # the screen is at F9001000
+    KINDS = (0, 0, 1, 2, 3, 4, 5, 8, 8, 12)
+
+    def __init__(self, mac, ours):
+        self.mac, self.ours, u = mac, ours, mac.u
+        L, at = self.long, self.at
+        try: u.mem_unmap(0xF9000000, 0x1000000)
+        except UcError: pass
+        u.mem_map_ptr(0xF9000000, 0x7A000, UC_PROT_ALL, ctypes.addressof(mac.mem) + self.SCREEN - 0x1000)
+        u.mem_write(0x9D6, bytes(4)); u.mem_write(0xBAA, P(">h", 20)); u.mem_write(0xA64, bytes(8)); u.mem_write(0xA6C, bytes(4)); u.mem_write(0xA84, bytes(4))
+        u.mem_write(0x9F6, bytes(4)); u.mem_write(0x20B, bytes([u.mem_read(0x20B, 1)[0] & 0x7F]))     # DragHook; the desktop is DeskPattern
+        mac.call(0xA8DE, P(">4hI", self.H, self.W, 20, 0, L(0x9EE)))
+        for p in (L(0x9DE), L(0xD2C)):
+            for k in (24, 28): mac.call(0xA8DE, P(">4hI", self.H, self.W, 0, 0, L(p + k)))
+        u.mem_write(self.SCREEN, bytes(self.ROW * self.H))
+        mac.call(0xA873, P(">I", L(0xD2C)))
+        self.script, self.trace = [], []
+        ends = {mac.vec(w): w for w in (0xA972, 0xA973, 0xA974, 0xA977)}
+
+        def mouse(u, a, n, _):
+            w, sp = ends.get(a), u.reg_read(UC_M68K_REG_A7)
+            if not w: return
+            args = sp + 4
+            if w == 0xA972:
+                port = at(self.mac.a5)
+                b = at(L(port + 2)) + 6 if u.mem_read(port + 6, 1)[0] & 0x80 else port + 8
+                top, left = struct.unpack(">hh", u.mem_read(b, 4))
+                v, h = self.script[0] if self.script else (0, 0)
+                u.mem_write(L(args) & 0xFFFFFF, P(">hh", v + top, h + left)); args += 4
+            else:
+                down = len(self.script) > 1
+                if down: self.script.pop(0)
+                u.mem_write(args, bytes([down, 0]))
+            back = L(sp)
+            u.reg_write(UC_M68K_REG_A7, args); u.reg_write(UC_M68K_REG_PC, back)
+        for a in ends: u.hook_add(UC_HOOK_CODE, mouse, begin=a, end=a)
+        self.ticks = 0x10000
+
+        def tick(u, acc, a, n, v, _):           # dragging waits for the next
+            self.ticks += 1; u.mem_write(0x16A, P(">I", self.ticks))
+        u.hook_add(UC_HOOK_MEM_READ, tick, begin=0x16A, end=0x16D)
+        # The system adds how far the mouse was when somebody last dragged something: forget it.
+        h = struct.unpack(">I", mac.call(0xA8D8, ret=4)["out"][:4])[0]
+        for _ in range(2):
+            self.script[:] = [(100, 100)]
+            mac.call(0xA8DE, P(">4hI", 120, 120, 90, 90, h))
+            x = mac.call(0xA905, P(">IhIIhhI", 0, 0, ARENA, ARENA, 100, 100, h), P(">4h", 0, 0, 480, 640), ret=4)
+            off = x["out"][:4]
+            if off == bytes(4): break
+            at_ = bytes(mac.mem[:0x800000]).find(off)
+            while at_ >= 0:
+                if at_ & 1 == 0 and not STACK - 0x8000 < at_ < STACK: u.mem_write(at_, bytes(4))
+                at_ = bytes(mac.mem[:0x800000]).find(off, at_ + 2)
+        u.mem_write(self.SCREEN, bytes(self.ROW * self.H))
+        self.clean = bytes(mac.mem[:0x1000000])
+        # The WDEF takes the inside of the close and zoom boxes from a picture in a colour
+        # table that the harness does not make right.
+        self.grey = {(0xA9, 0xE9)}
+
+    def other_layer(self, i, rom, ours):
+        """Where the Finder's windows are, the system does not paint the desktop."""
+        y, x = divmod(i, self.ROW)
+        return y < 236 and x >= 7 and ours in (0, 255) and (y, x) not in self.covered
+
+    def long(self, a): return struct.unpack(">I", self.mac.u.mem_read(a & 0xFFFFFF, 4))[0]
+    def at(self, h): return self.long(h) & 0xFFFFFF
+
+    def new(self, k, kind, box, title, show=1, go_away=1, colour=1, behind=0xFFFFFFFF):
+        t, l, b, r = box
+        return P(">IHIHHIII", 0x1234 + k, go_away << 8, behind, kind, show << 8, ARENA + 16, ARENA, self.AT + 0x200 * k), P(">4h", t, l, b, r) + bytes(8) + bytes([len(title)]) + title, 0xAA45 if colour else 0xA913
+
+    def box(self, r):
+        t, l = r.randrange(30, 380), r.randrange(-60, 560)
+        return t, l, t + r.randrange(40, 220), l + r.randrange(60, 380)
+
+    def title(self, r): return r.choice((b"Untitled", b"A", b"", b"Maze Wars", b"Read Me First"))
+
+    def setup(self, r, n):
+        ctypes.memmove(self.mac.mem, self.clean, len(self.clean)); self.mac.u.ctl_flush_tb()
+        self.n = n
+        for k in range(n):
+            stack, arena, w = self.new(k, r.choice(self.KINDS), self.box(r), self.title(r), r.random() < .8, r.random() < .7, r.random() < .7)
+            if self.mac.call(w, stack, arena, ret=4) is None: return False
+        return True
+
+    def see(self, peek):
+        long_ = lambda a: struct.unpack(">I", peek(a & 0xFFFFFF, 4))[0] & 0xFFFFFF
+        word = lambda a: struct.unpack(">h", peek(a & 0xFFFFFF, 2))[0]
+        region = lambda h: (lambda a: struct.unpack(f">{max(5, word(a) // 2)}h", peek(a, max(10, word(a) & 0x1FFE)))[1:])(long_(h))
+        out, w = {}, long_(0x9D6)
+        out["order"] = order = []
+        while w and len(order) < 12:
+            k = (w - self.AT) / 512
+            order.append(k)
+            b = long_(long_(w + 2)) + 6 if peek(w + 6, 1)[0] & 0x80 else w + 8
+            title = long_(long_(w + 134))
+            out[k] = dict(kind=word(w + 108), flags=[bool(c) for c in peek(w + 110, 4)], title=peek(title + 1, peek(title, 1)[0]), width=word(w + 138), refcon=long_(w + 152), bounds=struct.unpack(">4h", peek(b, 8)),
+                          rect=struct.unpack(">4h", peek(w + 16, 8)), structure=region(long_(w + 114)), content=region(long_(w + 118)), update=region(long_(w + 122)), vis=region(long_(w + 24)), clip=region(long_(w + 28)))
+            w = long_(w + 144)
+        out["activate"], out["deactivate"] = [(long_(a) - self.AT) / 512 for a in (0xA64, 0xA68)]
+        out["port"] = long_(long_(self.mac.a5))
+        return out
+
+    def compare(self, w, stack, arena, ret=0, script=()):
+        """What differs after a call, None if nothing does."""
+        mac, ours = self.mac, self.ours
+        ours.poke(0, mac.mem[:0x1000000]); ours.lib.handles_reset()
+        ctypes.c_int.in_dll(ours.lib, "toolbox_missing").value = 0
+        ctypes.c_int.in_dll(ours.lib, "mouse_at").value = 0; ctypes.c_int.in_dll(ours.lib, "mouse_moves").value = len(script)
+        points = (ctypes.c_int * 128).in_dll(ours.lib, "mouse_points")
+        for i, (v, h) in enumerate(script): points[2 * i], points[2 * i + 1] = v, h
+        self.script[:] = script
+        self.before = bytes(mac.u.mem_read(self.SCREEN, self.ROW * self.H))
+        x, y = mac.call(w, stack, arena, ret=ret), ours.call(w, stack, arena, ret=ret)
+        if x is None: return f"ROM: {mac.bad}"
+        if y is None: return "not done"
+        lost = ctypes.c_int.in_dll(ours.lib, "toolbox_missing").value
+        if lost: return f"calls {lost:04x}"
+        a, b = self.see(lambda q, n: bytes(mac.u.mem_read(q, n))), self.see(ours.peek)
+        if w == 0xA905 and x["out"][:4] == b"\x80\0" * 2:        # dragged away: the region may be anywhere
+            for q in (a, b):
+                for v in q.values():
+                    if isinstance(v, dict): v["structure"] = ()
+        if w == 0xA92D:         # the ROM leaves a closed window in CurDeactive
+            for q in (a, b): q["deactivate"] = -1 if q["deactivate"] not in q["order"] else q["deactivate"]
+        if x["sp"] != y["sp"]: return f"sp {x['sp']}/{y['sp']}"
+        if x["out"][:ret] != y["out"][:ret] and ret != 2 or ret == 2 and x["out"][:self.half] != y["out"][:self.half]: return f"result {x['out'][:ret].hex()}/{y['out'][:ret].hex()}"
+        if x["arena"][:8] != y["arena"][:8]: return f"out {x['arena'][:8].hex()}/{y['arena'][:8].hex()}"
+        for k in a:
+            if a[k] != b.get(k):
+                if isinstance(a[k], dict) and k in b: return f"window {k:g} " + "; ".join(f"{q}: {a[k][q]}/{b[k][q]}"[:400] for q in a[k] if a[k][q] != b[k][q])
+                return f"{k}: {a[k]}/{b.get(k)}"
+        p, q = bytes(mac.u.mem_read(self.SCREEN, self.ROW * self.H)), ours.peek(self.SCREEN, self.ROW * self.H)
+        if p != q:
+            self.covered = set()
+            for v in a.values():
+                if isinstance(v, dict) and v["flags"][0]: self.covered |= pixels(v["structure"], self.H, self.W)
+            d = [i for i, (c, e) in enumerate(zip(p, q)) if c != e and (c, e) not in self.grey and not self.other_layer(i, c, e)]
+            if not d: return None
+            rows, cols = [i // self.ROW for i in d], [i % self.ROW for i in d]
+            self.shots = p, q
+            return f"{len(d)} pixels in {min(rows), min(cols), max(rows) + 1, max(cols) + 1}, first {rows[0], cols[0]}: {p[d[0]]:02x}/{q[d[0]]:02x}"
+        return None
+
+
+def pixels(region, height, width):
+    """The pixels of a region, without its size word."""
+    t, l, b, q = region[:4]
+    if len(region) < 6: return {(y, x) for y in range(max(t, 0), min(b, height)) for x in range(max(l, 0), min(q, width))}
+    out, on, i, last = set(), set(), 4, t
+    while region[i] != 32767:
+        y = region[i]; i += 1
+        for v in range(max(last, 0), min(y, height)):
+            cols = sorted(on)
+            for c, e in zip(cols[::2], cols[1::2]): out |= {(v, x) for x in range(max(c, 0), min(e, width))}
+        while region[i] != 32767: on ^= {region[i]}; i += 1
+        i += 1; last = y
+    return out
+
+
+def windows(mac, ours, r, n, only, ready, system):
+    names = ("NewWindow", "ShowHide", "ShowWindow", "HideWindow", "SelectWindow", "BringToFront", "SendBehind", "HiliteWindow", "MoveWindow", "SizeWindow", "ZoomWindow", "CloseWindow",
+             "DrawGrowIcon", "SetWTitle", "InvalRect", "ValidRect", "BeginUpdate", "EndUpdate", "CheckUpdate", "FindWindow", "FrontWindow", "PaintOne", "PaintBehind", "CalcVis", "CalcVisBehind",
+             "ClipAbove", "GetWVariant", "TrackGoAway", "TrackBox", "DragGrayRgn", "DragWindow", "GrowWindow")
+    if not system or not ready or (only and not set(only) & set(names)): return 0
+    mac.limit = 60000000
+    given = Resources(mac, system, lambda kind, rid: kind in (b"WDEF", b"wctb", b"itl2", b"itl0", b"itl1") or (kind in (b"pmap", b"pixs") and rid < -14000))
+    before = bytes(mac.mem[:0x1000000])
+    d, failed = Windows(mac, ours), 0
+    for i, ((kind, rid), h) in enumerate(given.have.items()):
+        if kind in (b"WDEF", b"wctb"): ours.lib.add_font(200 + i, struct.unpack(">I", kind)[0], rid, h)
+    for name in names:
+        if only and name not in only: continue
+        bad = ran = 0
+        first = ""
+        for _ in range(n):
+            if not d.setup(r, r.randrange(1, 5)): first = first or f"ROM: {mac.bad}"; continue
+            k = r.randrange(d.n); w = d.AT + 512 * k
+            on, ret, arena, script, d.half = r.random() < .5, 0, b"", (), 1
+            pt = r.randrange(0, 480), r.randrange(0, 640)
+            box = struct.unpack(">4h", mac.u.mem_read(d.at(d.long(w + 114)) + 2, 8)) if d.long(w + 114) else (0, 0, 0, 0)
+            near = r.randrange(box[0] - 3, max(box[0] + 30, 1)), r.randrange(box[1] - 3, box[3] + 3)
+            if r.random() < .6: pt = near
+            one = P(">I", w)
+            mac.call(0xA873, r.choice((one, P(">I", d.long(0xD2C)), P(">I", d.long(0x9DE)))))
+            trap = {"ShowWindow": 0xA915, "HideWindow": 0xA916, "SelectWindow": 0xA91F, "BringToFront": 0xA920, "CloseWindow": 0xA92D, "DrawGrowIcon": 0xA904, "BeginUpdate": 0xA922, "EndUpdate": 0xA923,
+                    "CalcVis": 0xA909, "ClipAbove": 0xA90B}.get(name)
+            if name == "EndUpdate": mac.call(0xA922, one)
+            if trap: call = trap, one
+            elif name == "NewWindow":
+                stack, arena, t = d.new(d.n, r.choice(d.KINDS), d.box(r), d.title(r), r.random() < .8, r.random() < .7, r.random() < .7, r.choice((0xFFFFFFFF, 0xFFFFFFFF, 0, w)))
+                call, ret = (t, stack), 4
+            elif name == "ShowHide": call = 0xA908, P(">HI", on << 8, w)
+            elif name == "HiliteWindow": call = 0xA91C, P(">HI", on << 8, w)
+            elif name == "SendBehind": call = 0xA921, P(">I", r.choice([0, 0] + [d.AT + 512 * i for i in range(k)])) + one
+            elif name == "MoveWindow": call = 0xA91B, P(">HhhI", on << 8, r.randrange(30, 420), r.randrange(-60, 600), w)
+            elif name == "SizeWindow": call = 0xA91D, P(">HhhI", on << 8, r.randrange(40, 300), r.randrange(60, 400), w)
+            elif name == "ZoomWindow":
+                if not mac.u.mem_read(mac.call(0xA80A, one, ret=2) and w + 113, 1)[0]: continue
+                mac.call(0xA91F, one); mac.call(0xA873, one)    # the ROM needs it to be in front, and the port
+                call = 0xA83A, P(">HhI", on << 8, r.choice((7, 8)), w)
+            elif name == "SetWTitle": arena = bytes(16) + (lambda t: bytes([len(t)]) + t)(d.title(r)); call = 0xA91A, P(">I", ARENA + 16) + one
+            elif name in ("InvalRect", "ValidRect"):
+                mac.call(0xA873, one)
+                arena = P(">4h", *box_of(r)); call = 0xA928 if name == "InvalRect" else 0xA92A, P(">I", ARENA)
+            elif name == "CheckUpdate": call, ret = (0xA911, P(">I", ARENA)), 2
+            elif name == "FindWindow": call, ret, d.half = (0xA92C, P(">Ihh", ARENA, *pt)), 2, 2
+            elif name == "FrontWindow": call, ret = (0xA924, b""), 4
+            elif name in ("PaintOne", "PaintBehind", "CalcVisBehind"):
+                g = d.long(0x9EE) if r.random() < .3 else d.long(w + 114)
+                call = {"PaintOne": 0xA90C, "PaintBehind": 0xA90D, "CalcVisBehind": 0xA90A}[name], P(">I", g) + P(">I", r.choice((w, w, 0)) if name == "PaintOne" else w)
+            elif name == "GetWVariant": call, ret, d.half = (0xA80A, one), 2, 2
+            elif name in ("TrackGoAway", "TrackBox"):
+                mac.call(0xA91F, one)
+                script = [(box[0] + r.randrange(3, 18), box[1] + r.randrange(5, 25) if name == "TrackGoAway" or on else box[3] - r.randrange(5, 25)) for _ in range(r.randrange(1, 6))]
+                if box[1] < 0: continue
+                t, l, b, q = box        # the button goes down in the box
+                script[0] = t + 8, l + 12 if name == "TrackGoAway" or on else q - 15
+                call, ret = (0xA91E if name == "TrackGoAway" else 0xA83B, (b"" if name == "TrackGoAway" else P(">h", r.choice((7, 8)))) + P(">hh", *script[0]) + one), 2
+            else:
+                v, h = pt = box[0] + r.randrange(0, 15), box[1] + r.randrange(5, 60)
+                script = [(v, h)]
+                for _ in range(r.randrange(1, 6)): script.append((script[-1][0] + r.randrange(-40, 60), script[-1][1] + r.randrange(-60, 60)))
+                if r.random() < .5: script.append(script[-1])
+                if name == "DragWindow": arena, call = P(">4h", 24, 4, 476, 636), (0xA925, P(">Ihh", ARENA, v, h) + one)
+                elif name == "GrowWindow": arena, call, ret = P(">4h", r.randrange(40, 90), r.randrange(50, 90), r.randrange(200, 500), r.randrange(200, 600)), (0xA92B, P(">Ihh", ARENA, v, h) + one), 4
+                else:
+                    mac.call(0xA873, P(">I", d.long(0xD2C))); mac.call(0xA879, P(">I", d.long(0x9EE)))
+                    arena = P(">8h", min(r.randrange(0, 100), v), min(r.randrange(0, 100), h), r.randrange(200, 480), r.randrange(200, 640), r.randrange(0, 50), r.randrange(0, 50), r.randrange(300, 480), r.randrange(300, 640))
+                    call, ret = (0xA905, P(">IhIIhhI", 0, r.choice((0, 0, 1, 2)), ARENA + 8, ARENA, v, h, d.long(w + 114))), 4
+            was = d.see(lambda q, n: bytes(mac.u.mem_read(q, n)))
+            said = d.compare(*call, arena, ret=ret, script=script)
+            ran += 1
+            if said:
+                bad += 1
+                if not first or len(said) < len(first) - 60:
+                    first = f"{said}  [window {k} {call[1].hex()} arena {arena[:32].hex()} {script or ''}; before " + " ".join(
+                        f"{i:g}: kind {mac.u.mem_read(d.AT + int(512 * i) + 126, 1)[0]} visible, active, close {[int(v) for v in was[i]['flags'][:3]]} {was[i]['structure'][:4]}" for i in was["order"]) + "]"
+                    d.keep = d.before, getattr(d, "shots", None)
+        failed += bool(bad or not ran)
+        print(f"{name:16} {ran - bad}/{ran}" + (f"  {first[:900]}" if bad or not ran else ""))
+        if bad and os.environ.get("SHOTS") and d.keep[1]:
+            open(os.environ["SHOTS"] + "/" + name + ".raw", "wb").write(d.keep[0] + b"".join(d.keep[1]))
+    ctypes.memmove(mac.mem, before, len(before)); mac.u.ctl_flush_tb()
+    mac.limit = Mac.limit
+    return failed
+
+
+def box_of(r):
+    t, l = r.randrange(-20, 200), r.randrange(-20, 300)
+    return t, l, t + r.randrange(-1, 150), l + r.randrange(-1, 150)
 
 
 def main():
@@ -957,13 +1301,17 @@ def main():
                                 f"  [stack {k.get('stack', b'').hex()} arena {k.get('arena', b'')[:26].hex()} d0 {k.get('d0', 0):x} env {e or 0:x}]"
             failed += bool(bad or not ran)
             print(f"{name:14} {ran - bad}/{ran}" + (f"  {first}" if first else ""))
+        fonts = Fonts(mac, a.fonts, set(TEXT_FONTS)) if a.fonts else None
+        if fonts:
+            for i, ((kind, rid), h) in enumerate(fonts.have.items()): ours.lib.add_font(i, struct.unpack(">I", kind)[0], rid, h)
+        failed += windows(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system)
         failed += regions(mac, ours, random.Random(a.seed), a.n, a.only)
         failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += colours(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += copying(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += palettes(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += pictures(mac, ours, random.Random(a.seed), a.n // 5 or 1, a.only)
-        failed += texts(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only, a.fonts)
+        failed += texts(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only, fonts)
         failed += drawing(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only)
         if not a.only or "Elems" in a.only: elementary(mac, ours, random.Random(a.seed), a.n)
     return failed > 0

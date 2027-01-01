@@ -22,6 +22,7 @@ add_library(macrecomp STATIC
     runtime/draw.c          # lines and shapes in black and white or colour ports, CopyBits
     runtime/colour.c        # colours to pixel values
     runtime/text.c          # text with bitmap fonts
+    runtime/window.c        # windows, for hosts that have mr_toolbox()
 )
 target_compile_definitions(macrecomp PRIVATE MACRECOMP_NO_TRAP_STUB)
 target_include_directories(macrecomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

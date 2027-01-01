@@ -23,6 +23,7 @@ add_library(macrecomp STATIC
     runtime/colour.c        # colours to pixel values
     runtime/text.c          # text with bitmap fonts
     runtime/window.c        # windows, for hosts that have mr_toolbox()
+    runtime/menu.c          # menus, likewise
 )
 target_compile_definitions(macrecomp PRIVATE MACRECOMP_NO_TRAP_STUB)
 target_include_directories(macrecomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -3,20 +3,9 @@
  * What the routines do to the windows, and the look of the standard ones, was worked out
  * from a Quadra's ROM and its System file, and is compared with them by
  * tools/rom_check.py. */
-#include "macrecomp/window.h"
-#include "macrecomp/m68k.h"
-
-static uint32_t pop16(void) { const uint32_t v = m68k_r16(SP); SP += 2; return v; }
-static uint32_t pop32(void) { const uint32_t v = m68k_r32(SP); SP += 4; return v; }
-static int pops(void) { return (int16_t)pop16(); }
-static int rd(uint32_t a) { return (int16_t)m68k_r16(a); }
-static void wr(uint32_t a, int v) { m68k_w16(a, (uint32_t)v & 0xFFFF); }
-static void push16(int v) { SP -= 2; wr(SP, v); }
-static void push32(uint32_t v) { SP -= 4; m68k_w32(SP, v); }
-static void result(int yes) { m68k_w8(SP, yes ? 1 : 0); }
+#include "guest.h"
 
 enum {      /* a WindowRecord, after its port */
-    PORT_BITS = 2, PORT_VERSION = 6, PORT_RECT = 16, VIS_RGN = 24, CLIP_RGN = 28, PIC_SAVE = 92, RGN_SAVE = 96,
     KIND = 108, VISIBLE = 110, HILITED = 111, GO_AWAY = 112, SPARE = 113, STRUCTURE = 114, CONTENT = 118, UPDATE = 122,
     DEFINITION = 126, DATA = 130, TITLE = 134, TITLE_WIDTH = 138, CONTROLS = 140, NEXT = 144, PICTURE = 148, REF_CON = 152, RECORD = 156
 };
@@ -24,51 +13,13 @@ enum {      /* low memory */
     WINDOW_LIST = 0x9D6, SAVE_UPDATE = 0x9DA, PAINT_WHITE = 0x9DC, WMGR_PORT = 0x9DE, OLD_STRUCTURE = 0x9E6, OLD_CONTENT = 0x9EA,
     GRAY_RGN = 0x9EE, SAVE_VIS = 0x9F2, DRAG_HOOK = 0x9F6, DRAG_PATTERN = 0xA34, DESK_PATTERN = 0xA3C, CUR_ACTIVATE = 0xA64,
     CUR_DEACTIVE = 0xA68, DESK_HOOK = 0xA6C, GHOST_WINDOW = 0xA84, MBAR_HEIGHT = 0xBAA, TEMP_RECT = 0x9FA, AUX_LIST = 0xCD0,
-    DESK_CPAT = 0xCD8, WMGR_CPORT = 0xD2C, MAIN_DEVICE = 0x8A4, THE_DEVICE = 0xCC8, DESK_FLAGS = 0x20B
+    DESK_CPAT = 0xCD8, DESK_FLAGS = 0x20B
 };
 enum { AUX_NEXT = 0, AUX_OWNER = 4, AUX_TABLE = 8, AUX_FLAGS = 16, AUX_SIZE = 28 };
 enum { DRAW, HIT, CALC, NEW, DISPOSE, GROW, GROW_ICON };                        /* to a definition function */
 enum { NO_HIT, IN_CONTENT, IN_DRAG, IN_GROW, IN_GO_AWAY, IN_ZOOM_IN, IN_ZOOM_OUT };     /* from it */
 enum { T_WDEF = 0x57444546, T_WCTB = 0x77637462, T_WIND = 0x57494E44 };
 
-/* ---- the Toolbox, for ourselves ---- */
-static void call1(uint16_t w, uint32_t a) { push32(a); mr_toolbox(w); }
-static void call2(uint16_t w, uint32_t a, uint32_t b) { push32(a); push32(b); mr_toolbox(w); }
-static void call3(uint16_t w, uint32_t a, uint32_t b, uint32_t c) { push32(a); push32(b); push32(c); mr_toolbox(w); }
-static int ask(uint16_t w, uint32_t a) { push16(0); push32(a); mr_toolbox(w); const int yes = m68k_r8(SP) != 0; SP += 2; return yes; }
-static int asks(uint16_t w) { push16(0); mr_toolbox(w); const int yes = m68k_r8(SP) != 0; SP += 2; return yes; }
-
-static uint32_t new_rgn(void) { push32(0); mr_toolbox(0xA8D8); return pop32(); }
-static void dispose_rgn(uint32_t r) { call1(0xA8D9, r); }
-static void copy(uint32_t a, uint32_t to) { call2(0xA8DC, a, to); }
-static void sect(uint32_t a, uint32_t b, uint32_t to) { call3(0xA8E4, a, b, to); }
-static void join(uint32_t a, uint32_t b, uint32_t to) { call3(0xA8E5, a, b, to); }
-static void cut(uint32_t a, uint32_t b, uint32_t to) { call3(0xA8E6, a, b, to); }
-static void xor(uint32_t a, uint32_t b, uint32_t to) { call3(0xA8E7, a, b, to); }
-static int empty(uint32_t r) { const uint32_t at = m68k_r32(r); return rd(at + 2) >= rd(at + 6) || rd(at + 4) >= rd(at + 8); }
-static void offset(uint32_t r, int dh, int dv) { push32(r); push16(dh); push16(dv); mr_toolbox(0xA8E0); }
-static void rect_rgn(uint32_t r, int top, int left, int bottom, int right)
-{
-    push32(r); push16(left); push16(top); push16(right); push16(bottom); mr_toolbox(0xA8DE);
-}
-static int inside(int v, int h, uint32_t r)
-{
-    push16(0); push32((uint32_t)v << 16 | ((uint32_t)h & 0xFFFF)); push32(r);
-    mr_toolbox(0xA8E8);
-    const int yes = m68k_r8(SP) != 0;
-    SP += 2;
-    return yes;
-}
-
-static uint32_t the_port(void) { return m68k_r32(m68k_r32(M.a[5])); }
-static void set_port(uint32_t p) { call1(0xA873, p); }
-static uint32_t bounds(uint32_t port)           /* where a port's bounds are */
-{
-    return m68k_r16(port + PORT_VERSION) & 0x8000 ? m68k_r32(m68k_r32(port + PORT_BITS)) + 6 : port + PORT_BITS + 6;
-}
-static uint32_t screen_bounds(void) { return m68k_r32(m68k_r32(m68k_r32(m68k_r32(MAIN_DEVICE)) + 22)) + 6; }
-static int screen_depth(void) { return rd(m68k_r32(m68k_r32(m68k_r32(m68k_r32(MAIN_DEVICE)) + 22)) + 32); }
-static uint32_t wmgr(void) { return m68k_r32(WMGR_CPORT); }
 static uint32_t clip(void) { return m68k_r32(wmgr() + CLIP_RGN); }
 
 static uint32_t next(uint32_t w) { return m68k_r32(w + NEXT); }
@@ -105,7 +56,6 @@ static int variation(uint32_t w)
     return (int)(m68k_r32(w + DEFINITION) >> 24) & 15;                          /* as with 24-bit addresses */
 }
 
-typedef struct { int v[3]; } Rgb;
 enum { C_CONTENT, C_FRAME, C_TEXT, C_HILITE, C_TITLE, C_HILITE_LIGHT, C_HILITE_DARK, C_TITLE_LIGHT, C_TITLE_DARK, C_DIALOG_LIGHT, C_DIALOG_DARK, C_TINGE_LIGHT, C_TINGE_DARK, NCOLOURS };
 static const uint16_t Plain[NCOLOURS][3] = {    /* if a table says nothing */
     { 0xFFFF, 0xFFFF, 0xFFFF }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0xFFFF, 0xFFFF, 0xFFFF }, { 0xFFFF, 0xFFFF, 0xFFFF }, { 0, 0, 0 }, { 0xFFFF, 0xFFFF, 0xFFFF }, { 0, 0, 0 },
@@ -123,39 +73,9 @@ static void window_colours(uint32_t w, Rgb c[NCOLOURS])
         if (part >= 0 && part < NCOLOURS) for (uint32_t k = 0; k < 3; k++) c[part].v[k] = (int)m68k_r16(spec + 2 + 2 * k);
     }
 }
-static Rgb blend(Rgb light, Rgb dark, int part)         /* in fifteenths of the light */
-{
-    if (part == 15) return light;
-    for (int k = 0; k < 3; k++) {
-        const int v = dark.v[k] + (light.v[k] - dark.v[k]) * part / 15 + 1;
-        light.v[k] = v > 0xFFFF ? 0xFFFF : v;
-    }
-    return light;
-}
-static void use_colour(uint16_t w, Rgb c)
-{
-    push16(c.v[2]); push16(c.v[1]); push16(c.v[0]);
-    call1(w, SP);
-    SP += 6;
-}
-static void fore(Rgb c) { use_colour(0xAA14, c); }
-static void back(Rgb c) { use_colour(0xAA15, c); }
-static const Rgb Black = { { 0, 0, 0 } }, White = { { 0xFFFF, 0xFFFF, 0xFFFF } };
 
 /* ---- the standard window ---- */
 enum { TITLE_BAR = 18, TITLE_SIZE = 12 };
-typedef struct { int top, left, bottom, right; } Box;
-
-static void on_box(uint16_t w, Box b)
-{
-    push16(b.right); push16(b.bottom); push16(b.left); push16(b.top);
-    call1(w, SP);
-    SP += 8;
-}
-static void fill(int top, int left, int bottom, int right) { const Box b = { top, left, bottom, right }; on_box(0xA8A2, b); }
-static void frame(Box b) { on_box(0xA8A1, b); }
-static Box larger(Box b, int by) { b.top -= by; b.left -= by; b.bottom += by; b.right += by; return b; }
-
 static Box content_box(uint32_t w)              /* on the screen */
 {
     const uint32_t o = bounds(w), r = w + PORT_RECT;
@@ -266,8 +186,7 @@ static void show_title(uint32_t w, Box t, int active, int kind, const Rgb c[NCOL
         sect(r, clip(), clip());
         dispose_rgn(r);
     }
-    push16(x); push16(t.top + 13); mr_toolbox(0xA893);                          /* MoveTo */
-    call1(0xA884, m68k_r32(title));                                             /* DrawString */
+    text_at(t.top + 13, x, m68k_r32(title));
     call1(0xA879, kept);
     dispose_rgn(kept);
 }
@@ -279,11 +198,7 @@ static void standard_draw(uint32_t w, int kind, int part)
     window_colours(w, c);
     const Box b = content_box(w), t = title_box(b, kind);
     const int active = m68k_r8(w + HILITED) != 0, colour = in_colour();
-    push16(0); mr_toolbox(0xA887);              /* the system font, plain */
-    push16(0); mr_toolbox(0xA888);
-    push16(1); mr_toolbox(0xA889);
-    push16(0); mr_toolbox(0xA88A);
-    mr_toolbox(0xA89E);                         /* PenNormal */
+    text_plain();
     if (part) {
         if (part == IN_GO_AWAY) gadget(gadget_top(t), go_away_left(t), 0, 1, c);
         else if (part == IN_ZOOM_IN || part == IN_ZOOM_OUT) gadget(gadget_top(t), zoom_left(t), 1, 1, c);
@@ -391,7 +306,7 @@ static uint32_t define(uint32_t w, int message, uint32_t param)         /* calls
     if (mr_window_style(proc) == WDEF_OTHER) {
         const uint32_t sp = SP;
         push32(0); push16(kind); push32(w); push16(message); push32(param);
-        mr_call(m68k_r32(proc));
+        call_handle(proc);
         const uint32_t v = m68k_r32(SP);
         SP = sp;
         return v;
@@ -684,9 +599,7 @@ static void set_title(uint32_t w, uint32_t text)
     push16(0); mr_toolbox(0xA887);
     push16(0); mr_toolbox(0xA888);
     push16(0); mr_toolbox(0xA88A);
-    push16(0); call1(0xA88C, at);
-    wr(w + TITLE_WIDTH, rd(SP));
-    SP += 2;
+    wr(w + TITLE_WIDTH, text_width(at));
     set_port(port);
 }
 
@@ -925,13 +838,6 @@ static int check_update(uint32_t event)
 }
 
 /* ---- the mouse ---- */
-static void mouse(int *v, int *h)               /* in the port's coordinates */
-{
-    push32(0);
-    call1(0xA972, SP);
-    *v = rd(SP); *h = rd(SP + 2);
-    SP += 4;
-}
 static void hook(uint32_t proc)
 {
     if (!proc) return;
@@ -980,7 +886,6 @@ static void pin(const Box *r, int *v, int *h)
     if (*h < r->left) *h = r->left; else if (*h >= r->right) *h = r->right - 1;
     if (*v < r->top) *v = r->top; else if (*v >= r->bottom) *v = r->bottom - 1;
 }
-static Box box_at(uint32_t r) { const Box b = { rd(r), rd(r + 2), rd(r + 4), rd(r + 6) }; return b; }
 static int within(const Box *r, int v, int h) { return v >= r->top && v < r->bottom && h >= r->left && h < r->right; }
 
 /* Drags an outline of the region, in DragPattern; the region becomes the outline and goes

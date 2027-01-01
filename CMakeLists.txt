@@ -26,6 +26,7 @@ add_library(macrecomp STATIC
     runtime/menu.c          # menus, likewise
     runtime/control.c       # controls, likewise
     runtime/dialogs.c       # dialogs and alerts, likewise
+    runtime/lists.c         # lists, likewise
 )
 target_compile_definitions(macrecomp PRIVATE MACRECOMP_NO_TRAP_STUB)
 target_include_directories(macrecomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

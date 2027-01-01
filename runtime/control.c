@@ -154,16 +154,18 @@ static void draw_button(uint32_t c, int kind, int part)
 
 /* ---- scroll bars ---- */
 typedef struct { Box all, up, down, track, thumb; int across, active; } Bar;
+static int shift_v, shift_h;                    /* while drawing in the Window Manager's port */
 static Bar bar_of(uint32_t c)
 {
     Bar b;
     b.all = box_at(rect_of(c));
+    b.all.top += shift_v; b.all.bottom += shift_v; b.all.left += shift_h; b.all.right += shift_h;
     const int width = b.all.right - b.all.left, height = b.all.bottom - b.all.top;
     b.across = width > height;
     const int wide = b.across ? height : width, length = b.across ? width : height, low = rd(deref(c) + MIN), high = rd(deref(c) + MAX), value = rd(deref(c) + VALUE);
     const int box = length < 2 * wide ? length / 2 : wide, room = length - 2 * box;
     b.active = hilite(c) != INACTIVE && high > low && room > 0;
-    const int at = room > wide && high > low ? (int)(((int32_t)(room - wide) * (value - low) + (high - low - 1) / 2) / (high - low)) : 0;
+    const int at = room > wide && high > low ? (int)(((int32_t)(room - wide) * (value - low) + (high - low - 1) / 2) / (high - low)) : room > 0 && high > low && value >= high ? room - wide : 0;
     b.up = b.down = b.track = b.thumb = b.all;
     if (b.across) {
         b.up.right = b.up.left + box; b.down.left = b.down.right - box;
@@ -267,7 +269,7 @@ static void draw_track(const Bar *b, Box part, const Rgb q[NCOLOURS])
     SP = pattern + 8;
 }
 
-static void draw_bar(uint32_t c, int part)
+static void draw_bar_here(uint32_t c, int part)
 {
     Rgb q[NCOLOURS], s[NSHADES];
     const Bar b = bar_of(c);
@@ -284,14 +286,36 @@ static void draw_bar(uint32_t c, int part)
         }
         if (whole || part == INDICATORS) {
             Box before = b.track, behind = b.track;
-            const int thumb = b.active && (b.across ? b.track.right - b.track.left >= b.all.bottom - b.all.top : b.track.bottom - b.track.top >= b.all.right - b.all.left);
+            const int space = b.across ? b.track.right - b.track.left : b.track.bottom - b.track.top, wide = b.across ? b.all.bottom - b.all.top : b.all.right - b.all.left;
+            const int value = rd(deref(c) + VALUE), tight = b.active && space < wide, thumb = b.active && (!tight || value <= rd(deref(c) + MIN) || value >= rd(deref(c) + MAX));      /* without room only at the ends */
             if (b.across) { before.top++; before.bottom--; behind.top++; behind.bottom--; } else { before.left++; before.right--; behind.left++; behind.right--; }
             if (thumb) { if (b.across) { before.right = b.thumb.left; behind.left = b.thumb.right; } else { before.bottom = b.thumb.top; behind.top = b.thumb.bottom; } }
-            draw_track(&b, before, q);
+            if (tight && !thumb) { fore(White); fill(before.top, before.left, before.bottom, before.right); }
+            else draw_track(&b, before, q);
             if (thumb) { draw_track(&b, behind, q); draw_thumb(b.thumb, b.across, s); }
         }
     }
     return_port(&was);
+}
+
+/* Scroll bars have their colours in a window without any too. */
+static void draw_bar(uint32_t c, int part)
+{
+    const uint32_t port = the_port(), screen = m68k_r32(m68k_r32(m68k_r32(m68k_r32(m68k_r32(MAIN_DEVICE)) + 22)));
+    if (in_colour() || screen_depth() < 4 || m68k_r16(port + PORT_VERSION) & 0x8000 || m68k_r32(port + PORT_BITS) != screen) { draw_bar_here(c, part); return; }
+    const uint32_t clip = m68k_r32(wmgr() + CLIP_RGN), kept = new_rgn(), r = new_rgn();
+    const int v = -rd(bounds(port)), h = -rd(bounds(port) + 2);
+    copy(clip, kept);
+    sect(m68k_r32(port + VIS_RGN), m68k_r32(port + CLIP_RGN), r);
+    offset(r, h, v);
+    set_port(wmgr());
+    copy(r, clip);
+    shift_v = v; shift_h = h;
+    draw_bar_here(c, part);
+    shift_v = shift_h = 0;
+    copy(kept, clip);
+    set_port(port);
+    dispose_rgn(kept); dispose_rgn(r);
 }
 
 static int within(Box b, int v, int h) { return v >= b.top && v < b.bottom && h >= b.left && h < b.right; }

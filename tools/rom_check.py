@@ -32,7 +32,8 @@ a copy of the same memory. The top bit of a 16-bit pixel is not compared.
 Windows are compared on a screen in memory, with --system and --fonts: after a call on a
 few random windows, the list of them, their regions and every pixel have to be the same.
 Menus likewise, except for the two that the system adds to the bar; while the mouse is down
-the screen is compared just before the button goes up as well.
+the screen is compared just before the button goes up as well. Dialogs are compared at every
+event they ask for; TextEdit and whatever else is not ours is the ROM's on both sides.
 
 Needs a C compiler and `pip install unicorn`.
 """
@@ -54,11 +55,11 @@ P = struct.pack
 
 
 class Mac:
-    def __init__(s, rom, ram):
+    def __init__(s, rom, ram, mem=None):
         s.ram0=open(ram,'rb').read()[:0x1000000]; rom=open(rom,'rb').read()
         s.u=u=Uc(UC_ARCH_M68K,UC_MODE_BIG_ENDIAN); u.ctl_set_cpu_model(UC_CPU_M68K_M68040)
         s.ram0=s.ram0[:0x800000]+rom+s.ram0[0x900000:]      # the ROM's 24-bit address
-        s.mem=ctypes.create_string_buffer(s.ram0,0x1000000); p=ctypes.addressof(s.mem); u.mem_map_ptr(0,0x1000000,UC_PROT_ALL,p)
+        s.mem=mem or ctypes.create_string_buffer(s.ram0,0x1000000); p=ctypes.addressof(s.mem); u.mem_map_ptr(0,0x1000000,UC_PROT_ALL,p)
         u.mem_map_ptr(0xFC000000,0x100000,UC_PROT_ALL,p+0xC00000)     # slot C, where STACK and ARENA are, in 32-bit form
         u.mem_map(0x40800000,0x100000); u.mem_write(0x40800000,rom); u.mem_map(0x50F00000,0x100000)
         global STACK
@@ -185,7 +186,8 @@ class Fonts:
                 if w in (0xA9A4, 0xA9A6): u.mem_write(args, bytes(2))
                 u.mem_write(0xA60, bytes(2))
             u.reg_write(UC_M68K_REG_A7, args); u.reg_write(UC_M68K_REG_PC, back)
-        for a in at: mac.u.hook_add(UC_HOOK_CODE, hook, begin=a, end=a)
+        self.hook = lambda mac: [mac.u.hook_add(UC_HOOK_CODE, hook, begin=a, end=a) for a in at]
+        self.hook(mac)
         mac.call(0xA854, d0=12, ret=2)                      # FlushFonts: forget those of the running Mac
 
     def load(self, mac, data):
@@ -199,7 +201,7 @@ class Resources:
     def __init__(self, mac, system, wanted):
         import macresources
         self.data = {(bytes(q.type), q.id): bytes(q.data) for q in macresources.parse_file(open(system, "rb").read())}
-        self.have, self.asked, entry = {}, set(), mac.vec(0xA9A0)
+        self.have, self.asked = {}, set()
         for k, v in self.data.items():
             if wanted(*k):
                 h = mac.call(0xA122, d0=len(v))["a0"]
@@ -214,21 +216,19 @@ class Resources:
             back = struct.unpack(">I", u.mem_read(sp, 4))[0]
             u.mem_write(sp + 10, P(">I", self.have[kind, rid])); u.mem_write(0xA60, bytes(2))
             u.reg_write(UC_M68K_REG_A7, sp + 10); u.reg_write(UC_M68K_REG_PC, back)
-        mac.u.hook_add(UC_HOOK_CODE, hook, begin=entry, end=entry)
 
         def release(u, a, n, _):        # they stay
             sp = u.reg_read(UC_M68K_REG_A7)
             back, h = struct.unpack(">II", u.mem_read(sp, 8))
             if h in self.have.values(): u.reg_write(UC_M68K_REG_A7, sp + 8); u.reg_write(UC_M68K_REG_PC, back)
-        entry = mac.vec(0xA9A3)
-        mac.u.hook_add(UC_HOOK_CODE, release, begin=entry, end=entry)
 
         def dispose(u, a, n, _):        # GetCTable would have given a copy
             if u.reg_read(UC_M68K_REG_A0) & 0xFFFFFFFF not in self.have.values(): return
             sp = u.reg_read(UC_M68K_REG_A7)
             u.reg_write(UC_M68K_REG_D0, 0); u.reg_write(UC_M68K_REG_A7, sp + 4); u.reg_write(UC_M68K_REG_PC, struct.unpack(">I", u.mem_read(sp, 4))[0])
-        entry = mac.vec(0xA023)
-        mac.u.hook_add(UC_HOOK_CODE, dispose, begin=entry, end=entry)
+        entries = [(mac.vec(w), f) for w, f in ((0xA9A0, hook), (0xA9A3, release), (0xA023, dispose))]
+        self.hook = lambda mac: [mac.u.hook_add(UC_HOOK_CODE, f, begin=a, end=a) for a, f in entries]
+        self.hook(mac)
 
 
 class State(ctypes.Structure):
@@ -239,12 +239,19 @@ class State(ctypes.Structure):
 
 # The Memory Manager and the rest of the Toolbox that our routines call.
 HOST = r"""
+/* With `other` set, what is not ours is done by the ROM in the same memory. */
+#include <setjmp.h>
+int gave_up; static jmp_buf out;
+static void (*other)(uint16_t), (*other_call)(uint32_t);
+void set_other(void (*a)(uint16_t), void (*b)(uint32_t)) { other = a; other_call = b; }
+static uint32_t ask(uint16_t w, uint32_t d0, uint32_t a0, int reg) { const M68K s = M; M.d[0] = d0; M.a[0] = a0; other(w); if (gave_up) longjmp(out, 1); const uint32_t r = reg ? M.a[0] : M.d[0]; M = s; return r; }
 static int busy[64], last; static uint32_t big, big_size;
 static uint32_t block(void) { for (int i = 1; i <= 64; i++) { int k = (last + i) % 64; if (!busy[k]) { busy[last = k] = 1; return k; } } last = (last + 1) % 64; return last; }
 void handles_reset(void) { for (int i = 0; i < 64; i++) busy[i] = 0; }
-uint32_t mr_handle_new(uint32_t n) { (void)n; uint32_t k = block(), h = 0xD00000 + 4 * k; m68k_w32(h, 0xD01000 + 0x8000 * k); return h; }
+uint32_t mr_handle_new(uint32_t n) { if (other) return ask(0xA122, n, 0, 1); uint32_t k = block(), h = 0xD00000 + 4 * k; m68k_w32(h, 0xD01000 + 0x8000 * k); return h; }
 int mr_handle_resize(uint32_t h, uint32_t n)
 {
+    if (other) return h && !ask(0xA024, n, h, 0);
     if (h && (h & 0xFFFFFF) < 0xD00000) {
         uint32_t to = 0xD01000 + 0x8000 * block(), at = m68k_r32(h);
         for (uint32_t i = 0; i < n; i += 2) m68k_w16(to + i, m68k_r16(at + i));
@@ -252,15 +259,15 @@ int mr_handle_resize(uint32_t h, uint32_t n)
     }
     return h && n <= 0x8000;
 }
-void mr_handle_dispose(uint32_t h) { if (h >= 0xD00000 && h < 0xD00100) busy[(h - 0xD00000) / 4] = 0; }
+void mr_handle_dispose(uint32_t h) { if (other) ask(0xA023, 0, h, 0); else if (h >= 0xD00000 && h < 0xD00100) busy[(h - 0xD00000) / 4] = 0; }
 void set_size(uint32_t h, uint32_t n) { big = h; big_size = n; }
-uint32_t mr_handle_size(uint32_t h) { return h == big ? big_size : 8; }
-uint32_t mr_pointer_new(uint32_t n) { (void)n; return 0xF80000; }
-void mr_pointer_dispose(uint32_t p) { (void)p; }
+uint32_t mr_handle_size(uint32_t h) { return other ? h ? ask(0xA025, 0, h, 0) : 0 : h == big ? big_size : 8; }
+uint32_t mr_pointer_new(uint32_t n) { return other ? ask(0xA11E, n, 0, 1) : 0xF80000; }
+void mr_pointer_dispose(uint32_t p) { if (other) ask(0xA01F, 0, p, 0); }
 int mr_window_style(uint32_t d) { (void)d; return 0; } int mr_menu_is_standard(uint32_t d) { (void)d; return 1; }
 uint32_t scroll_bars; int mr_control_style(uint32_t d) { return (d & 0xFFFFFF) == scroll_bars; }
-void mr_front_changed(void) {} void mr_window_closed(uint32_t w) { (void)w; } void mr_call(uint32_t p) { (void)p; }
-int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t), mm_trap(uint16_t), cm_trap(uint16_t);
+void mr_front_changed(void) {} void mr_window_closed(uint32_t w) { (void)w; } void mr_call(uint32_t p) { if (other) { other_call(p); if (gave_up) longjmp(out, 1); } }
+int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t), mm_trap(uint16_t), cm_trap(uint16_t), dm_trap(uint16_t);
 int toolbox_missing, mouse_points[64][2], mouse_moves, mouse_at, mouse_seen; unsigned char mouse_screen[1024 * 480];
 static void open_port(int colour)
 {
@@ -288,7 +295,8 @@ static void open_port(int colour)
 }
 void mr_toolbox(uint16_t w)
 {
-    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w)) return;
+    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w)) return;
+    if (other) { other(w); if (gave_up) longjmp(out, 1); return; }
     switch (w) {
     case 0xA86F: open_port(0); return;
     case 0xAA00: open_port(1); return;
@@ -301,6 +309,7 @@ void mr_toolbox(uint16_t w)
     default: if (!toolbox_missing) toolbox_missing = w; 
     }
 }
+int tried(int w) { gave_up = 0; if (setjmp(out)) return 0; return tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w); }
 """
 
 
@@ -327,7 +336,7 @@ class Ours:
                     "uint32_t mr_palette(uint32_t w){ (void)w; return palette; } int mr_palette_index(uint32_t p,int i){ return p==palette ? slots[i] : -1; } void mr_device_changed(void){ changed++; }\n"
                     + HOST)
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", f'-DMACRECOMP_HOST="{host}"', "-I" + ROOT + "/include", src,
-                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", ROOT + "/runtime/menu.c", ROOT + "/runtime/control.c", "-lm", "-o", lib], check=True)
+                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", ROOT + "/runtime/menu.c", ROOT + "/runtime/control.c", ROOT + "/runtime/dialogs.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
         self.lib.state.restype = ctypes.POINTER(State)
         self.s, self.mac = self.lib.state().contents, mac
@@ -346,7 +355,7 @@ class Ours:
         for i in range(8): s.d[i], s.a[i] = 0xD0D0D000 + i, 0
         s.d[0], s.a[0], s.a[1], s.a[5], s.a[7] = d0 & 0xFFFFFFFF, a0, a1, self.mac.a5, sp
         s.x = s.n = s.z = s.v = s.c = 0
-        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w) and not self.lib.dr_trap(w) and not self.lib.cl_trap(w) and not self.lib.tx_trap(w) and not self.lib.wm_trap(w) and not self.lib.mm_trap(w) and not self.lib.cm_trap(w): return None
+        if not self.lib.tried(w): return None
         e = s.a[7]
         return dict(sp=e - sp, out=self.peek(e, max(0, STACK - e)), arena=self.peek(ARENA, 0x400), d0=s.d[0], a0=s.a[0],
                     ccr=s.x << 4 | s.n << 3 | s.z << 2 | s.v << 1 | s.c)
@@ -1027,6 +1036,38 @@ def texts(mac, ours, r, n, only, fonts):
     return failed
 
 
+def mouse_of(mac):
+    """Gives a Mac a mouse that goes where mac.script says, and a clock that goes on when read."""
+    mac.script = []
+    ends = {mac.vec(w): w for w in (0xA972, 0xA973, 0xA974, 0xA977)}
+    L = lambda a: struct.unpack(">I", mac.u.mem_read(a & 0xFFFFFF, 4))[0]
+    at = lambda h: L(h) & 0xFFFFFF
+
+    def mouse(u, a, n, _):
+        w, sp = ends.get(a), u.reg_read(UC_M68K_REG_A7)
+        if not w: return
+        args = sp + 4
+        if w == 0xA972:
+            port = at(at(mac.a5))
+            b = at(L(port + 2)) + 6 if u.mem_read(port + 6, 1)[0] & 0x80 else port + 8
+            top, left = struct.unpack(">hh", u.mem_read(b, 4))
+            v, h = mac.script[0] if mac.script else (0, 0)
+            u.mem_write(L(args) & 0xFFFFFF, P(">hh", v + top, h + left)); args += 4
+        else:
+            down = len(mac.script) > 1
+            if not down and mac.held is None: mac.held = bytes(u.mem_read(Windows.SCREEN, Windows.ROW * Windows.H))      # just before it is let go
+            if down: mac.script.pop(0)
+            u.mem_write(args, bytes([down, 0]))
+        back = L(sp)
+        u.reg_write(UC_M68K_REG_A7, args); u.reg_write(UC_M68K_REG_PC, back)
+    for a in ends: mac.u.hook_add(UC_HOOK_CODE, mouse, begin=a, end=a)
+    mac.ticks = 0x10000
+
+    def tick(u, acc, a, n, v, _):           # dragging waits for the next
+        mac.ticks += 1; u.mem_write(0x16A, P(">I", mac.ticks))
+    mac.u.hook_add(UC_HOOK_MEM_READ, tick, begin=0x16A, end=0x16D)
+
+
 class Windows:
     """Windows of the standard kinds on a screen that is in the memory both sides have."""
     SCREEN, ROW, H, W, AT = 0xC81000, 1024, 480, 640, 0xC51000        # the screen is at F9001000
@@ -1046,33 +1087,8 @@ class Windows:
             for k in (24, 28): mac.call(0xA8DE, P(">4hI", self.H, self.W, 0, 0, L(p + k)))
         u.mem_write(self.SCREEN, bytes(self.ROW * self.H))
         mac.call(0xA873, P(">I", L(0xD2C)))
-        hooked = hasattr(mac, "script")           # where the mouse goes; the hooks are made once
-        self.script = mac.script = getattr(mac, "script", [])
-        ends = {mac.vec(w): w for w in (0xA972, 0xA973, 0xA974, 0xA977)}
-
-        def mouse(u, a, n, _):
-            w, sp = ends.get(a), u.reg_read(UC_M68K_REG_A7)
-            if not w: return
-            args = sp + 4
-            if w == 0xA972:
-                port = at(at(self.mac.a5))
-                b = at(L(port + 2)) + 6 if u.mem_read(port + 6, 1)[0] & 0x80 else port + 8
-                top, left = struct.unpack(">hh", u.mem_read(b, 4))
-                v, h = self.script[0] if self.script else (0, 0)
-                u.mem_write(L(args) & 0xFFFFFF, P(">hh", v + top, h + left)); args += 4
-            else:
-                down = len(self.script) > 1
-                if not down and mac.held is None: mac.held = bytes(u.mem_read(self.SCREEN, self.ROW * self.H))      # just before it is let go
-                if down: self.script.pop(0)
-                u.mem_write(args, bytes([down, 0]))
-            back = L(sp)
-            u.reg_write(UC_M68K_REG_A7, args); u.reg_write(UC_M68K_REG_PC, back)
-        for a in ends if not hooked else (): u.hook_add(UC_HOOK_CODE, mouse, begin=a, end=a)
-        self.ticks = 0x10000
-
-        def tick(u, acc, a, n, v, _):           # dragging waits for the next
-            self.ticks += 1; u.mem_write(0x16A, P(">I", self.ticks))
-        if not hooked: u.hook_add(UC_HOOK_MEM_READ, tick, begin=0x16A, end=0x16D)
+        if not hasattr(mac, "script"): mouse_of(mac)        # the hooks are made once
+        self.script = mac.script
         # The system adds how far the mouse was when somebody last dragged something: forget it.
         h = struct.unpack(">I", mac.call(0xA8D8, ret=4)["out"][:4])[0]
         for _ in range(2):
@@ -1588,6 +1604,312 @@ def controls(mac, ours, r, n, only, ready, system):
     return failed
 
 
+class Dialogs(Windows):
+    """A dialog with a few items. What is not ours, TextEdit above all, is done by the same ROM
+    on our side: in a second Mac whose memory is ours."""
+    DIALOG = 2
+
+    def __init__(self, mac, ours, fonts, given, files):
+        super().__init__(mac, ours)
+        self.other = Mac(*files, mem=ours.mem)
+        try: self.other.u.mem_unmap(0xF9000000, 0x1000000)
+        except UcError: pass
+        self.other.u.mem_map_ptr(0xF9000000, 0x7A000, UC_PROT_ALL, ctypes.addressof(ours.mem) + self.SCREEN - 0x1000)
+        for m in (fonts, given): m.hook(self.other)
+        mouse_of(self.other); self.other.limit = mac.limit
+        for m in (mac, self.other): self.events_of(m)
+        u = mac.u
+        u.mem_write(0x2F4, P(">I", 0x7FFFFFFF))                 # CaretTime: it does not blink
+        u.mem_write(0xA9C, bytes(4)); u.mem_write(0xA98, bytes(4)); u.mem_write(0xAA0, bytes(16)); u.mem_write(0xAFA, bytes(2))
+        # A user item: inverts its box.  pop the return, item, dialog; box of the item by GetDItem
+        self.USER, self.FILTER = 0xC50800, 0xC50900
+        u.mem_write(self.USER, bytes.fromhex("4e56fff0 2f2e000a 3f2e0008 486efff4 486efff8 486efff0 a98d"
+                                             "2f2e000a a873 486efff0 a8a4 4e5e 205f 5c8f 4ed0".replace(" ", "")))
+        self.clean = bytes(mac.mem[:0x1000000])
+        self.calls = ctypes.CFUNCTYPE(None, ctypes.c_uint16)(self.trap), ctypes.CFUNCTYPE(None, ctypes.c_uint32)(self.jump)
+        self.lost = None
+
+    def events_of(self, mac):
+        """GetNextEvent and the like give what mac.events has."""
+        mac.events, mac.sounds = [], 0
+        entries = {mac.vec(w): w for w in (0xA970, 0xA971, 0xA860, 0xA9B4, 0xA9C8, 0xA01F)}
+
+        def event(u, a, n, _):
+            w, sp = entries.get(a), u.reg_read(UC_M68K_REG_A7)
+            if not w: return
+            back = struct.unpack(">I", u.mem_read(sp, 4))[0]; args = sp + 4
+            if w == 0xA01F:             # the dialog is in no heap
+                if u.reg_read(UC_M68K_REG_A0) & 0xFFFFFF != self.AT: return
+                mac.sounds += 100; u.reg_write(UC_M68K_REG_D0, 0)
+            if w in (0xA970, 0xA971, 0xA860):
+                if w == 0xA860: args += 8
+                at, mask = struct.unpack(">IH", u.mem_read(args, 6)); args += 6
+                e = mac.events.pop(0) if mac.events else None
+                mac.shown.append(bytes(u.mem_read(self.SCREEN, self.ROW * self.H)))
+                if e is None: mac.bad = mac.bad or "no more events"; u.emu_stop(); return
+                mac.script[:] = e[1]
+                mac.regions.append(self.update(lambda a, n: bytes(u.mem_read(a, n))))
+                if len(e) > 2: u.mem_write(self.SCREEN + e[2] * self.ROW, b"\x33" * (200 * self.ROW))       # something was in front
+                e = e[0] if e[0][2:6] != b"fron" else e[0][:2] + bytes(u.mem_read(0x9D6, 4)) + e[0][6:], e[1]        # an event of the front window
+                u.mem_write(at & 0xFFFFFF, e[0]); u.mem_write(args, bytes([e[0][1] != 0, 0]))
+            elif w == 0xA9C8: args += 2; mac.sounds += 1
+            u.reg_write(UC_M68K_REG_A7, args); u.reg_write(UC_M68K_REG_PC, back)
+        for a in entries: mac.u.hook_add(UC_HOOK_CODE, event, begin=a, end=a)
+
+    def in_front(self): return self.long(0x9D6) & 0xFFFFFF == self.AT and self.mac.u.mem_read(self.AT + 110, 1)[0]     # any other window would be taken for a dialog
+
+    def update(self, peek):
+        """The update region of the front window."""
+        L = lambda a: struct.unpack(">I", peek(a & 0xFFFFFF, 4))[0]
+        w = L(0x9D6)
+        if not w: return b""
+        q = L(L(w + 122)) & 0xFFFFFF
+        return peek(q, struct.unpack(">H", peek(q, 2))[0] & 0x1FFE)
+
+    def go(self, at, w=0):
+        u, s, m = self.other.u, self.ours.s, self.other
+        sp = s.a[7] - 4
+        m.bad = None
+        u.mem_write(sp & 0xFFFFFF if sp >> 24 == 0 else sp, P(">I", STOP))
+        u.reg_write(UC_M68K_REG_SR, 0x2000)
+        for i in range(8): u.reg_write(UC_M68K_REG_D0 + i, s.d[i]); u.reg_write(UC_M68K_REG_A0 + i, s.a[i])
+        u.reg_write(UC_M68K_REG_A5, m.a5); u.reg_write(UC_M68K_REG_A7, sp)
+        if w and not w & 0x800: u.reg_write(UC_M68K_REG_D1, w)
+        try: u.emu_start(at, STOP, count=m.limit)
+        except UcError as e: m.bad = m.bad or str(e)
+        if m.bad or u.reg_read(UC_M68K_REG_PC) != STOP: self.lost = f"{w:04x}: {m.bad or 'does not end'}"; ctypes.c_int.in_dll(self.ours.lib, "gave_up").value = 1; return
+        for i in range(8): s.d[i] = u.reg_read(UC_M68K_REG_D0 + i) & 0xFFFFFFFF; s.a[i] = u.reg_read(UC_M68K_REG_A0 + i) & 0xFFFFFFFF
+
+    def trap(self, w): self.seen.append(w); self.go(self.other.vec(w), w)
+    def jump(self, p): self.go(p)
+
+    def items(self, r, width, height, n=None, edit=True):
+        """An item list, as in a 'DITL'."""
+        n = r.randrange(1, 7) if n is None else n
+        out, y = P(">h", n - 1), 8
+        for i in range(n):
+            kind = r.choice((4, 4, 4, 5, 6, 8, 8, 16, 16, 32, 64, 0) if edit else (4, 5, 8, 8, 32))
+            h, w = {4: (20, 70), 5: (16, 90), 6: (16, 90), 8: (r.choice((16, 32, 48)), r.randrange(40, 180)), 16: (r.choice((16, 32)), r.randrange(50, 150)), 32: (32, 32), 64: (30, 50), 0: (20, 40)}[kind]
+            left = r.randrange(6, max(7, width - w - 6))
+            t, l = (y, left) if r.random() < .9 else (r.randrange(0, height), left)
+            y = t + h + r.choice((8, 10, 13)) if t == y else y
+            if r.random() < .1: l += 16384
+            text = {4: (b"OK", b"Cancel", b"Quit"), 5: (b"Check", b"On"), 6: (b"One", b"Two"), 8: (b"Save the changes?", b"Hello ^0 and ^1.", b"One\rTwo", b"A rather long line that has to be broken somewhere", b"", b"^2 gone ^", b"trailing   "),
+                    16: (b"", b"Name", b"Some words that are long"), 32: (P(">h", 300),), 64: (P(">h", 300),), 0: (b"",)}[kind]
+            text = r.choice(text)
+            out += P(">I4hBB", 0, t, l, t + h, l + w, kind | (128 if r.random() < (.2 if kind < 8 and kind else .6) else 0), len(text)) + text + bytes(len(text) & 1)
+        return out
+
+    def new_dialog(self, r, k=0, n=None):
+        t, l, h, w = r.randrange(40, 200), r.randrange(10, 250), r.randrange(80, 230), r.randrange(160, 340)
+        data, kind = self.items(r, w, h, n), r.choice((1, 1, 2, 3, 0))
+        x = self.mac.call(0xA122, d0=len(data)); m = self.mac.u
+        m.mem_write(self.at(x["a0"]), data)
+        title = self.title(r)
+        return (P(">IIHIHHIII", x["a0"], 0x77, r.choice((0, 256)), r.choice((0xFFFFFFFF, 0xFFFFFFFF, 0)), kind, (r.random() < .9) << 8, ARENA + 16, ARENA, self.AT + 0x200 * k),
+                P(">4h", t, l, t + h, l + w) + bytes(8) + bytes([len(title)]) + title)
+
+    def setup(self, r, n=None):
+        ctypes.memmove(self.mac.mem, self.clean, len(self.clean)); self.mac.u.ctl_flush_tb()
+        self.n, call = 3, self.mac.call
+        texts = [r.choice((b"Bob", b"", b"a second one", b"X")) for _ in range(4)]
+        if r.random() < .7: call(0xA98B, b"".join(P(">I", ARENA + 32 * k) for k in (3, 2, 1, 0)), b"".join((bytes([len(t)]) + t).ljust(32, b"\0") for t in texts))
+        if r.random() < .4: call(*(lambda s, a, w: (w, s, a))(*self.new(1, 0, self.box(r), b"Behind")), ret=4)
+        if call(r.choice((0xA97D, 0xAA4B)), *self.new_dialog(r, n=n), ret=4) is None: return False
+        if r.random() < .15: call(*(lambda s, a, w: (w, s, a))(*self.new(2, 0, self.box(r), b"Before")), ret=4)
+        self.list = self.at(self.long(self.AT + 156))
+        self.count = struct.unpack(">h", self.mac.u.mem_read(self.list, 2))[0] + 1
+        self.item, q = [], self.list + 2
+        for _ in range(self.count):
+            h, t, l, b, e, kind, size = struct.unpack(">I4hBB", self.mac.u.mem_read(q, 14))
+            self.item.append((kind, (t, l, b, e), h))
+            if not kind & 127 and r.random() < .7: self.mac.u.mem_write(q, P(">I", self.USER))
+            q += 14 + (size + 1 & ~1)
+        if r.random() < .7: call(0xA981, P(">I", self.AT)); call(0xA873, P(">I", self.AT)); call(0xA92A, P(">I", ARENA), P(">4h", -20, -20, 500, 600))
+        call(0xA873, P(">I", r.choice((self.AT, self.long(0x9DE)))))
+        return not self.mac.bad
+
+    def see(self, peek):
+        long_ = lambda a: struct.unpack(">I", peek(a & 0xFFFFFF, 4))[0] & 0xFFFFFF
+        out = super().see(peek)
+        for k in out["order"]:
+            p = int(self.AT + 512 * k); v = out[k]
+            v["text"] = peek(p + 68, 8), peek(p + 52, 6), peek(p + 36, 12), peek(p + 80, 8)
+            c, v["controls"] = long_(p + 140), []
+            while c and len(v["controls"]) < 12:
+                q = long_(c)
+                v["controls"].append((struct.unpack(">4h", peek(q + 8, 8)), bool(peek(q + 16, 1)[0]), *struct.unpack(">B3h", peek(q + 17, 7)), long_(q + 36), peek(q + 41, peek(q + 40, 1)[0])))
+                c = long_(q)
+            if v["kind"] != self.DIALOG: continue
+            q = long_(long_(p + 156)) if long_(p + 156) else 0
+            v["fields"], v["items"] = struct.unpack(">2x2h", peek(p + 162, 6))[1:] + struct.unpack(">h", peek(p + 168, 2)), []
+            for _ in range(struct.unpack(">h", peek(q, 2))[0] + 1 if q else 0):
+                h, t, l, b, e, kind, size = struct.unpack(">I4hBB", peek(q + 2, 14))
+                n = self.size(peek, h) if kind & 24 and h else 0
+                v["items"].append((kind, (t, l, b, e), peek(long_(h), n) if kind & 24 and h else bool(h), peek(q + 16, size)))
+                q += 14 + (size + 1 & ~1)
+            te = long_(p + 160)
+            if te:
+                q = long_(te); n = struct.unpack(">h", peek(q + 60, 2))[0]
+                v["edit"] = dict(dest=struct.unpack(">4h", peek(q, 8)), view=struct.unpack(">4h", peek(q + 8, 8)), height=struct.unpack(">2h", peek(q + 24, 4)), sel=struct.unpack(">2h", peek(q + 32, 4)), active=peek(q + 36, 2), just=peek(q + 58, 2), length=n,
+                                 look=peek(q + 74, 8), port=long_(q + 82), lines=struct.unpack(">h", peek(q + 94, 2))[0])
+            else: v["edit"] = None
+        out["strings"] = [peek(long_(long_(0xAA0 + 4 * k)) + 1, peek(long_(long_(0xAA0 + 4 * k)), 1)[0]) if long_(0xAA0 + 4 * k) else None for k in range(4)]
+        out["alert"] = peek(0xA98, 4)
+        return out
+
+    def size(self, peek, h):        # of a block in a 24-bit heap, from its header
+        q = struct.unpack(">I", peek(h & 0xFFFFFF, 4))[0] & 0xFFFFFF
+        tag, size = struct.unpack(">BI", b"%c" % peek(q - 8, 1)[0] + b"\0" + peek(q - 7, 3))
+        return max(0, min(400, size - 8 - (tag & 15)))
+
+    def both(self, w, stack, arena, ret=0, script=(), events=()):
+        self.lost, self.seen = None, []
+        for m in (self.mac, self.other): m.events, m.sounds, m.shown, m.regions = list(events), 0, [], []
+        self.other.u.ctl_flush_tb(); self.other.script[:] = script; self.other.held = None; self.other.ticks = self.mac.ticks
+        self.ours.lib.set_other(*self.calls)
+        got = super().both(w, stack, arena, ret, script)
+        self.ours.lib.set_other(None, None)
+        return f"calls {self.lost}" if self.lost else got
+
+    def compare(self, w, stack, arena, ret=0, script=(), events=(), half=False, handle=False, outs=(128, 160)):
+        got = self.both(w, stack, arena, ret, script, events)
+        if isinstance(got, str): return got
+        (x, y), mac, ours = got, self.mac, self.ours
+        a, b = self.see(lambda q, n: bytes(mac.u.mem_read(q, n))), self.see(ours.peek)
+        for q in (a, b): q["deactivate"] = -1 if q["deactivate"] not in q["order"] else q["deactivate"]
+        if x["sp"] != y["sp"]: return f"sp {x['sp']}/{y['sp']}"
+        n = 1 if half else ret
+        if not handle and x["out"][:n] != y["out"][:n]: return f"result {x['out'][:n].hex()}/{y['out'][:n].hex()}"
+        if x["arena"][outs[0]:outs[1]] != y["arena"][outs[0]:outs[1]]: return f"out {x['arena'][outs[0]:outs[1]].hex()}/{y['arena'][outs[0]:outs[1]].hex()}"
+        for k in a:
+            if a[k] != b.get(k): return f"window {k}: " + "; ".join(f"{q} {a[k][q]}/{b[k][q]}"[:500] for q in a[k] if a[k][q] != b[k].get(q)) if isinstance(a[k], dict) and k in b else f"{k}: {a[k]}/{b.get(k)}"
+        if mac.sounds != self.other.sounds: return f"beeps {mac.sounds}/{self.other.sounds}"
+        if len(mac.events) != len(self.other.events): return f"events left {len(mac.events)}/{len(self.other.events)}"
+        for k, (p, q) in enumerate(zip(mac.regions, self.other.regions)):
+            if p != q: return f"update at event {k}: {[struct.unpack(f'>{len(e) // 2}h', e) for e in (p, q)]}"
+        self.covered = set()
+        for v in a.values():
+            if isinstance(v, dict) and v["flags"][0] and v["structure"]: self.covered |= pixels(v["structure"], self.H, self.W)
+        last = bytes(mac.u.mem_read(self.SCREEN, self.ROW * self.H)), ours.peek(self.SCREEN, self.ROW * self.H)
+        for k, (p, q) in enumerate([*zip(mac.shown, self.other.shown), last]):
+            if p == q: continue
+            open_ = self.alert if w in (0xA985, 0xA986, 0xA987, 0xA988) and k < len(mac.shown) else (0, 0, 0, 0)
+            d = [i for i, (c, e) in enumerate(zip(p, q)) if c != e and (c, e) not in self.grey and
+                 (open_[0] <= i // self.ROW < open_[2] and open_[1] <= i % self.ROW < open_[3] or not self.other_layer(i, c, e))]
+            if not d: continue
+            rows, cols = [i // self.ROW for i in d], [i % self.ROW for i in d]
+            self.shots = p, q
+            return f"{len(d)} pixels in {min(rows), min(cols), max(rows) + 1, max(cols) + 1}, first {rows[0], cols[0]}: {p[d[0]]:02x}/{q[d[0]]:02x}" + (f" at event {k}" if k < len(mac.shown) else "")
+        return None
+
+
+def dialogs(mac, ours, r, n, only, ready, system, files):
+    names = ("TETextBox", "NewDialog", "GetNewDialog", "CloseDialog", "DisposDialog", "DrawDialog", "UpdtDialog", "FindDItem", "GetDItem", "SetDItem", "ParamText", "GetIText", "SetIText", "SelIText", "HideDItem", "ShowDItem",
+             "IsDialogEvent", "DialogSelect", "ModalDialog", "StopAlert", "NoteAlert", "CautionAlert", "Alert")
+    if not system or not ready or (only and not set(only) & set(names)): return 0
+    mac.limit = 60000000
+    given = Resources(mac, system, lambda kind, rid: kind in (b"WDEF", b"CDEF", b"wctb", b"cctb", b"PAT ", b"itl2") or (kind in (b"pmap", b"pixs", b"clut") and rid < 0) or (kind in (b"ICON", b"cicn") and rid in (0, 1, 2)))
+    picture = P(">h4h", 0, 0, 0, 30, 50) + bytes.fromhex("1101 a000 82 01 000a 0000 0000 001e 0032".replace(" ", "")) + bytes([0x31]) + P(">4h", 3, 4, 20, 41) + bytes([0x38]) + b"\xff"
+    own = {(b"PICT", 300): picture, (b"ICON", 300): bytes(random.Random(5).randrange(256) for _ in range(128))}
+    for k, v in own.items():
+        h = mac.call(0xA122, d0=len(v))["a0"]; mac.u.mem_write(struct.unpack(">I", mac.u.mem_read(h, 4))[0] & 0xFFFFFF, v); given.have[k] = h
+    before = bytes(mac.mem[:0x1000000])
+    d, failed = Dialogs(mac, ours, ready, given, files), 0
+    ids = [k for k in given.have if k[0] in (b"WDEF", b"CDEF", b"cctb", b"ICON", b"cicn", b"PICT")]
+    for i, k in enumerate(ids): ours.lib.add_font(160 + i, struct.unpack(">I", k[0])[0], k[1], given.have[k])
+    ctypes.c_uint32.in_dll(ours.lib, "scroll_bars").value = given.have[b"CDEF", 1]
+    def template(slot, kind, rid, data):       # made anew for each case, as setup() puts the memory back
+        h = mac.call(0xA122, d0=len(data))["a0"]; mac.u.mem_write(d.at(h), data)
+        given.have[kind, rid] = h; ours.lib.add_font(slot, struct.unpack(">I", kind)[0], rid, h)
+    for name in names:
+        if only and name not in only: continue
+        bad = ran = 0
+        first = ""
+        for _ in range(n):
+            if not d.setup(r): first = first or f"ROM: {mac.bad}"; continue
+            i = r.randrange(1, d.count + 1) if r.random() < .95 else r.choice((0, d.count + 1))
+            kind, (t, l, b, q), h = d.item[max(0, min(i, d.count) - 1)]
+            one, ret, arena, more = P(">I", d.AT), 0, b"", {}
+            v0, h0 = struct.unpack(">2h", mac.u.mem_read(d.at(d.long(d.AT + 2)) + 6 if mac.u.mem_read(d.AT + 6, 1)[0] & 0x80 else d.AT + 8, 4))
+            inside = (r.randrange(t, b), r.randrange(l, q)) if r.random() < .9 and l < 8192 else (r.randrange(-20, 250), r.randrange(-20, 350))
+            text = lambda t: bytes([len(t)]) + t
+            when = lambda what, message, at=(0, 0), flags=0, path=(): (P(">hIIhhh", what, message, 0x10000, *at, flags), [(at[0], at[1])] + list(path))
+            click = lambda at, flags=0: when(1, 0, (at[0] - v0, at[1] - h0), flags, [(at[0] - v0, at[1] - h0)] * 2)
+            if name == "TETextBox":
+                words = r.choice((b"Hello there my friend", b"One\rTwo\r\rThree", b"Supercalifragilistic expialidocious", b"", b"  lead and trail  ", b"A B C D E F G H I J K L M", b"end\r"))
+                call, arena = (0xA9CE, P(">hIII", r.choice((0, 1, -1)), ARENA, len(words), ARENA + 16)), P(">4h", 10, 10, 10 + r.randrange(10, 80), 10 + r.randrange(30, 200)) + bytes(8) + words
+                mac.call(0xA873, one)
+            elif name == "NewDialog":
+                ctypes.memmove(mac.mem, d.clean, len(d.clean)); mac.u.ctl_flush_tb()
+                stack, arena = d.new_dialog(r); call, ret, more = (r.choice((0xA97D, 0xAA4B)), stack), 4, {}
+            elif name in ("CloseDialog", "DisposDialog", "DrawDialog"): call = {"C": 0xA982, "i": 0xA983, "r": 0xA981}[name[0] if name[0] == "C" else name[1]], one
+            elif name == "GetNewDialog":
+                ctypes.memmove(mac.mem, d.clean, len(d.clean)); mac.u.ctl_flush_tb()
+                high, wide, title = r.randrange(90, 200), r.randrange(160, 340), d.title(r)
+                template(200, b"DLOG", 400, P(">4hhHHIhB", 50, 60, 50 + high, 60 + wide, r.choice((0, 1, 2, 3)), r.choice((0, 256)), r.choice((0, 256)), 0x55, 401, len(title)) + title)
+                template(201, b"DITL", 401, d.items(r, wide, high))
+                call, ret = (0xA97C, P(">IIh", 0xFFFFFFFF, d.AT, 400)), 4
+            elif name == "UpdtDialog": call = 0xA978, P(">I", d.long(d.AT + 24)) + one
+            elif name == "FindDItem": call, ret = (0xA984, P(">hh", *inside) + one), 2
+            elif name == "GetDItem": call = 0xA98D, P(">IIIh", ARENA + 128, ARENA + 136, ARENA + 140, i) + one
+            elif name == "SetDItem": call, arena = (0xA98E, P(">IIhh", ARENA, 0, r.choice((0, 128)), i) + one), P(">4h", 1, 2, 30, 40)
+            elif name == "ParamText": call, arena = (0xA98B, b"".join(P(">I", r.choice((ARENA + 32 * k, ARENA + 32 * k, 0))) for k in (3, 2, 1, 0))), b"".join(text(r.choice((b"abc", b"", b"longer than before"))).ljust(32, b"\0") for _ in range(4))
+            elif name in ("GetIText", "SetIText", "SelIText"):
+                at = [k for k, e in enumerate(d.item) if e[0] & 127 in ((16,) if name == "SelIText" else (8, 16))]
+                if not at: continue
+                i = r.choice(at); h = d.item[i][2]
+                if name == "GetIText": call = 0xA990, P(">II", ARENA + 128, h)
+                elif name == "SetIText": call, arena = (0xA98F, P(">II", ARENA, h)), text(r.choice((b"New text", b"", b"Something that is a good deal longer")))
+                else: call = 0xA97E, P(">hhh", *r.choice(((32767, 0), (2, 0), (3, 3), (0, 0))), i + 1) + one
+            elif name in ("HideDItem", "ShowDItem"):
+                if name[0] == "S" and r.random() < .7: mac.call(0xA827, P(">h", i) + one)
+                call = 0xA827 if name[0] == "H" else 0xA828, P(">h", i) + one
+            elif name in ("IsDialogEvent", "DialogSelect"):
+                w = r.choice((0x200, 0)) * (r.random() < .3 and name[0] == "I") + d.AT
+                e = r.choice((click(inside), click(inside), when(3, ord(r.choice("aB \t\x08\r\x1c"))), when(6, w), when(8, w, flags=r.choice((0, 1))), when(2, 0), when(0, 0)))
+                if name == "DialogSelect" and struct.unpack(">h", mac.u.mem_read(d.AT + 108, 2))[0] != 2: continue
+                if name == "DialogSelect" and not d.in_front(): continue
+                call = (0xA97F, P(">I", ARENA)) if name[0] == "I" else (0xA980, P(">III", ARENA + 128, ARENA + 132, ARENA))
+                ret, arena, more = 2, e[0], dict(half=True, script=e[1])
+            else:
+                happens = [click(inside), when(3, ord(r.choice("xY\x08\t"))), click((r.randrange(-60, 300), r.randrange(-60, 300))), when(3, 13), when(0, 0)]
+                happens = [r.choice(happens) for _ in range(r.randrange(0, 4))]
+                if name == "ModalDialog":
+                    if not d.in_front(): continue
+                    good = [e for e in d.item if e[0] & 127 in (4, 5, 6) and not e[0] & 128 and e[1][1] < 8192 and e[1][2] < 80]
+                    if not good: continue
+                    e = r.choice(good)[1]
+                    call, more = (0xA991, P(">II", ARENA + 128, 0)), dict(events=happens + [click((e[0] + 5, e[1] + 5)), when(3, 13)] + [when(0, 0)])
+                else:
+                    top, left, high, wide = r.randrange(40, 200), r.randrange(10, 200), r.randrange(90, 160), r.randrange(220, 340)
+                    d.alert = top - 8, left - 8, top + high + 8, left + wide + 8
+                    template(200, b"ALRT", 400, P(">4hhH", top, left, top + high, left + wide, 401, r.choice((0x5555, 0x4444, 0xCDEF, 0x7654, 0xF721))))
+                    words = r.choice((b"Save the changes to ^0?", b"^1", b"That did not work, and here is why"))
+                    template(201, b"DITL", 401, P(">h", 2) + P(">I4hBB", 0, high - 30, wide - 80, high - 10, wide - 10, 4, 2) + b"OK" + P(">I4hBB", 0, high - 30, wide - 160, high - 10, wide - 90, 4, 6) + b"Cancel" +
+                             P(">I4hBB", 0, 10, 75, 60, wide - 10, 136, len(words)) + words + bytes(len(words) & 1))
+                    if r.random() < .5: mac.u.mem_write(0xA98, P(">hh", 400, r.randrange(4)))
+                    call, ret = ({"S": 0xA986, "N": 0xA987, "C": 0xA988, "A": 0xA985}[name[0]], P(">Ih", 0, 400)), 2
+                    more = dict(events=[r.choice((when(6, 0x66726F6E), when(6, 0x66726F6E) + (r.randrange(40, 250),), when(8, 0x66726F6E, flags=1))) for _ in range(r.randrange(3))] + [when(3, ord("x")), when(0, 0), when(3, 13), when(3, 13)])
+            said = d.compare(*call, arena, ret=ret, **more)
+            if said and mac.bad == d.other.bad == "no more events": continue
+            ran += 1
+            if said:
+                bad += 1
+                if os.environ.get("SHOTS") and hasattr(d, "shots"): open(f"{os.environ['SHOTS']}/{name}{bad}.raw", "wb").write(d.before + b"".join(d.shots))
+                if os.environ.get("EACH") and bad < 5: print("   ", said[:110], call[1].hex()[-16:], arena[:16].hex(), [(k & 255, e) for k, e, _ in d.item])
+                if not first or len(said) < len(first) - 60:
+                    first = f"{said}  [{call[1].hex()} item {i} of {[(k & 255, e) for k, e, _ in d.item]} arena {arena[:16].hex()} {more}]"
+                    d.keep = d.before, getattr(d, "shots", None)
+        failed += bool(bad or not ran)
+        print(f"{name:16} {ran - bad}/{ran}" + (f"  {first[:900]}" if bad or not ran else ""), flush=True)
+        if bad and os.environ.get("SHOTS") and d.keep[1]:
+            open(os.environ["SHOTS"] + "/" + name + ".raw", "wb").write(d.keep[0] + b"".join(d.keep[1]))
+    ctypes.memmove(mac.mem, before, len(before)); mac.u.ctl_flush_tb()
+    mac.limit = Mac.limit
+    return failed
+
+
 def box_of(r):
     t, l = r.randrange(-20, 200), r.randrange(-20, 300)
     return t, l, t + r.randrange(-1, 150), l + r.randrange(-1, 150)
@@ -1636,6 +1958,7 @@ def main():
         failed += windows(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system)
         failed += menus(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system)
         failed += controls(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system)
+        failed += dialogs(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
         failed += regions(mac, ours, random.Random(a.seed), a.n, a.only)
         failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += colours(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)

@@ -134,7 +134,7 @@ static void gadget(int top, int left, int zoom, int pressed, const Rgb c[NCOLOUR
         fore(dark); fill(top, left, top + GADGET, left + GADGET);
         fore(c[C_TINGE_LIGHT]); fill(top + 1, left + 1, top + GADGET, left + GADGET);
         fore(dark); fill(top + 2, left + 2, top + 10, left + 10);
-        fore(blend(c[C_HILITE_LIGHT], c[C_HILITE_DARK], 11)); fill(top + 2, left + 2, top + 9, left + 9);
+        fore(blend(c[C_HILITE_LIGHT], c[C_HILITE_DARK], 10)); fill(top + 2, left + 2, top + 9, left + 9);
         if (zoom) { fore(dark); fill(top + 2, left + 6, top + 7, left + 7); fill(top + 6, left + 2, top + 7, left + 7); }
         return;
     }
@@ -142,7 +142,7 @@ static void gadget(int top, int left, int zoom, int pressed, const Rgb c[NCOLOUR
     static const uint8_t rays[] = { 0x08, 0x49, 0x2A, 0x00, 0x00, 0x00, 0x2A, 0x49, 0x08 };     /* a flash */
     if (in_colour()) {
         fore(Black); fill(top, left, top + GADGET, left + GADGET);
-        fore(blend(c[C_HILITE_LIGHT], c[C_HILITE_DARK], 11)); fill(top + 1, left + 1, top + GADGET - 1, left + GADGET - 1);
+        fore(blend(c[C_TINGE_LIGHT], c[C_TINGE_DARK], 10)); fill(top + 1, left + 1, top + GADGET - 1, left + GADGET - 1);
         fore(Black);
     }
     bar(rays, 9, top + 1, left + 1);
@@ -261,16 +261,15 @@ static int standard_hit(uint32_t w, int kind, int v, int h)
     return IN_DRAG;
 }
 
-static void standard_grow(uint32_t w, int kind, uint32_t r)
+static void standard_grow(uint32_t r)           /* whatever its kind */
 {
     const Box b = { rd(r), rd(r + 2), rd(r + 4), rd(r + 6) };
     Box outer = larger(b, 1);
-    (void)w;
-    if (has_title(kind)) outer.top -= TITLE_BAR;
+    outer.top -= TITLE_BAR;
     frame(outer);
-    if (has_title(kind)) fill(b.top - 1, b.left, b.top, b.right);
-    fill(b.top, b.right - 15, b.bottom, b.right - 14);
-    fill(b.bottom - 15, b.left, b.bottom - 14, b.right);
+    fill(b.top - 1, b.left - 1, b.top, b.right + 2);       /* over the frame, which takes that away again */
+    fill(b.top - 1, b.right - 15, b.bottom + 2, b.right - 14);
+    fill(b.bottom - 15, b.left - 1, b.bottom - 14, b.right + 2);
 }
 
 static void raised(int top, int left, int size, Rgb light, Rgb dark, Rgb inside)        /* a square with its edges lit */
@@ -292,9 +291,9 @@ static void standard_grow_icon(uint32_t w)      /* whatever its kind */
     fore(active && colour ? blend(c[C_TITLE_LIGHT], c[C_TITLE_DARK], 14) : c[C_CONTENT]);
     fill(top + 1, left + 1, b.bottom, b.right);
     if (active) {
-        const Rgb grey = blend(c[C_HILITE_LIGHT], c[C_HILITE_DARK], 11), dark = colour ? blend(c[C_TINGE_LIGHT], c[C_TINGE_DARK], 0) : Black, light = colour ? c[C_TINGE_LIGHT] : White;
+        const Rgb grey = blend(c[C_HILITE_LIGHT], c[C_HILITE_DARK], 10), paler = blend(c[C_HILITE_LIGHT], c[C_HILITE_DARK], 11), dark = colour ? blend(c[C_TINGE_LIGHT], c[C_TINGE_DARK], 0) : Black, light = colour ? c[C_TINGE_LIGHT] : White;
         raised(top + 4, left + 4, 9, light, dark, colour ? grey : White);
-        raised(top + 3, left + 3, 6, light, dark, colour ? grey : White);
+        raised(top + 3, left + 3, 6, light, dark, colour ? paler : White);
     }
     fore(Black);
 }
@@ -315,7 +314,7 @@ static uint32_t define(uint32_t w, int message, uint32_t param)         /* calls
     case DRAW: standard_draw(w, kind, (int)(param & 0xFFFF)); return 0;
     case HIT: return (uint32_t)standard_hit(w, kind, (int16_t)(param >> 16), (int16_t)param);
     case CALC: calculate(w, kind); return 0;
-    case GROW: standard_grow(w, kind, param); return 0;
+    case GROW: standard_grow(param); return 0;
     case GROW_ICON: standard_grow_icon(w); return 0;
     case NEW:
         if (has_zoom(kind)) {
@@ -893,7 +892,7 @@ static int within(const Box *r, int v, int h) { return v >= r->top && v < r->bot
 static uint32_t drag_region(uint32_t region, int v, int h, const Box limit, const Box slop, int axis, uint32_t action)
 {
     const int v0 = v, h0 = h;
-    int shown = 0, lv = v, lh = h;              /* where the outline is */
+    int shown = 0, away = 0, lv = v, lh = h;    /* where the outline is */
     const uint32_t inner = new_rgn(), edge = region;
     SP -= 18;
     const uint32_t pen = SP;
@@ -902,7 +901,14 @@ static uint32_t drag_region(uint32_t region, int v, int h, const Box limit, cons
     push32(inner); push16(1); push16(1); mr_toolbox(0xA8E1);                    /* InsetRgn */
     cut(region, inner, region);
     dispose_rgn(inner);
-    call1(0xA89D, DRAG_PATTERN);                                                /* PenPat */
+    const int down = rd(bounds(the_port())) & 7, along = rd(bounds(the_port()) + 2) & 7;
+    SP -= 8;
+    for (int i = 0; i < 8; i++) {               /* the pattern lies as on the screen */
+        const uint32_t row = m68k_r8(DRAG_PATTERN + (uint32_t)((i - down) & 7));
+        m68k_w8(SP + (uint32_t)i, row >> along | row << (8 - along));
+    }
+    call1(0xA89D, SP);                                                          /* PenPat */
+    SP += 8;
     push16(10); mr_toolbox(0xA89C);                                             /* PenMode(patXor) */
     for (;;) {
         int nv, nh;
@@ -918,6 +924,7 @@ static uint32_t drag_region(uint32_t region, int v, int h, const Box limit, cons
             if (on) call1(0xA8D3, edge);
             shown = on;
         }
+        away = !on;
         hook(action);
         hook(m68k_r32(DRAG_HOOK));
         if (!asks(0xA973)) break;                                               /* StillDown */
@@ -925,10 +932,10 @@ static uint32_t drag_region(uint32_t region, int v, int h, const Box limit, cons
     if (shown) call1(0xA8D3, edge);
     call1(0xA899, pen);
     SP += 18;
-    return shown ? (uint32_t)(lv - v0) << 16 | ((uint32_t)(lh - h0) & 0xFFFF) : 0x80008000u;
+    return away ? 0x80008000u : (uint32_t)(lv - v0) << 16 | ((uint32_t)(lh - h0) & 0xFFFF);
 }
 
-static void grey_pattern(void) { m68k_w32(DRAG_PATTERN, 0xAA55AA55); m68k_w32(DRAG_PATTERN + 4, 0xAA55AA55); }
+static void grey_pattern(void) { m68k_w32(DRAG_PATTERN, 0x55AA55AA); m68k_w32(DRAG_PATTERN + 4, 0x55AA55AA); }
 
 static int command_key(void) { return m68k_r8(0x17A) >> 7 & 1; }                /* KeyMap, key 0x37 */
 

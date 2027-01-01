@@ -216,6 +216,20 @@ class Resources:
             u.reg_write(UC_M68K_REG_A7, sp + 10); u.reg_write(UC_M68K_REG_PC, back)
         mac.u.hook_add(UC_HOOK_CODE, hook, begin=entry, end=entry)
 
+        def release(u, a, n, _):        # they stay
+            sp = u.reg_read(UC_M68K_REG_A7)
+            back, h = struct.unpack(">II", u.mem_read(sp, 8))
+            if h in self.have.values(): u.reg_write(UC_M68K_REG_A7, sp + 8); u.reg_write(UC_M68K_REG_PC, back)
+        entry = mac.vec(0xA9A3)
+        mac.u.hook_add(UC_HOOK_CODE, release, begin=entry, end=entry)
+
+        def dispose(u, a, n, _):        # GetCTable would have given a copy
+            if u.reg_read(UC_M68K_REG_A0) & 0xFFFFFFFF not in self.have.values(): return
+            sp = u.reg_read(UC_M68K_REG_A7)
+            u.reg_write(UC_M68K_REG_D0, 0); u.reg_write(UC_M68K_REG_A7, sp + 4); u.reg_write(UC_M68K_REG_PC, struct.unpack(">I", u.mem_read(sp, 4))[0])
+        entry = mac.vec(0xA023)
+        mac.u.hook_add(UC_HOOK_CODE, dispose, begin=entry, end=entry)
+
 
 class State(ctypes.Structure):
     _fields_ = [("d", ctypes.c_uint32 * 8), ("a", ctypes.c_uint32 * 8), ("pc", ctypes.c_uint32), ("x", ctypes.c_int),
@@ -244,8 +258,9 @@ uint32_t mr_handle_size(uint32_t h) { return h == big ? big_size : 8; }
 uint32_t mr_pointer_new(uint32_t n) { (void)n; return 0xF80000; }
 void mr_pointer_dispose(uint32_t p) { (void)p; }
 int mr_window_style(uint32_t d) { (void)d; return 0; } int mr_menu_is_standard(uint32_t d) { (void)d; return 1; }
+uint32_t scroll_bars; int mr_control_style(uint32_t d) { return (d & 0xFFFFFF) == scroll_bars; }
 void mr_front_changed(void) {} void mr_window_closed(uint32_t w) { (void)w; } void mr_call(uint32_t p) { (void)p; }
-int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t), mm_trap(uint16_t);
+int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t), mm_trap(uint16_t), cm_trap(uint16_t);
 int toolbox_missing, mouse_points[64][2], mouse_moves, mouse_at, mouse_seen; unsigned char mouse_screen[1024 * 480];
 static void open_port(int colour)
 {
@@ -273,11 +288,11 @@ static void open_port(int colour)
 }
 void mr_toolbox(uint16_t w)
 {
-    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w)) return;
+    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w)) return;
     switch (w) {
     case 0xA86F: open_port(0); return;
     case 0xAA00: open_port(1); return;
-    case 0xA87D: case 0xA956: case 0xA8F5: SP += 4; return;
+    case 0xA87D: case 0xA8F5: SP += 4; return;
     case 0xA972: { const uint32_t at = m68k_r32(SP), p = m68k_r32(m68k_r32(M.a[5])), b = m68k_r16(p + 6) & 0x8000 ? m68k_r32(m68k_r32(p + 2)) + 6 : p + 8; SP += 4;
         m68k_w16(at, mouse_points[mouse_at][0] + m68k_r16(b)); m68k_w16(at + 2, mouse_points[mouse_at][1] + m68k_r16(b + 2)); return; }
     case 0xA973: case 0xA977: if (mouse_at + 1 == mouse_moves && !mouse_seen) { mouse_seen = 1; memcpy(mouse_screen, M.mem + 0xC81000, sizeof mouse_screen); } m68k_w8(SP, mouse_at + 1 < mouse_moves); if (mouse_at + 1 < mouse_moves) mouse_at++; return;
@@ -312,7 +327,7 @@ class Ours:
                     "uint32_t mr_palette(uint32_t w){ (void)w; return palette; } int mr_palette_index(uint32_t p,int i){ return p==palette ? slots[i] : -1; } void mr_device_changed(void){ changed++; }\n"
                     + HOST)
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", f'-DMACRECOMP_HOST="{host}"', "-I" + ROOT + "/include", src,
-                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", ROOT + "/runtime/menu.c", "-lm", "-o", lib], check=True)
+                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", ROOT + "/runtime/menu.c", ROOT + "/runtime/control.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
         self.lib.state.restype = ctypes.POINTER(State)
         self.s, self.mac = self.lib.state().contents, mac
@@ -331,7 +346,7 @@ class Ours:
         for i in range(8): s.d[i], s.a[i] = 0xD0D0D000 + i, 0
         s.d[0], s.a[0], s.a[1], s.a[5], s.a[7] = d0 & 0xFFFFFFFF, a0, a1, self.mac.a5, sp
         s.x = s.n = s.z = s.v = s.c = 0
-        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w) and not self.lib.dr_trap(w) and not self.lib.cl_trap(w) and not self.lib.tx_trap(w) and not self.lib.wm_trap(w) and not self.lib.mm_trap(w): return None
+        if not self.lib.tu_trap(w) and not self.lib.rg_trap(w) and not self.lib.dr_trap(w) and not self.lib.cl_trap(w) and not self.lib.tx_trap(w) and not self.lib.wm_trap(w) and not self.lib.mm_trap(w) and not self.lib.cm_trap(w): return None
         e = s.a[7]
         return dict(sp=e - sp, out=self.peek(e, max(0, STACK - e)), arena=self.peek(ARENA, 0x400), d0=s.d[0], a0=s.a[0],
                     ccr=s.x << 4 | s.n << 3 | s.z << 2 | s.v << 1 | s.c)
@@ -1040,7 +1055,7 @@ class Windows:
             if not w: return
             args = sp + 4
             if w == 0xA972:
-                port = at(self.mac.a5)
+                port = at(at(self.mac.a5))
                 b = at(L(port + 2)) + 6 if u.mem_read(port + 6, 1)[0] & 0x80 else port + 8
                 top, left = struct.unpack(">hh", u.mem_read(b, 4))
                 v, h = self.script[0] if self.script else (0, 0)
@@ -1072,9 +1087,9 @@ class Windows:
                 at_ = bytes(mac.mem[:0x800000]).find(off, at_ + 2)
         u.mem_write(self.SCREEN, bytes(self.ROW * self.H))
         self.clean = bytes(mac.mem[:0x1000000])
-        # The WDEF takes the inside of the close and zoom boxes from a picture in a colour
-        # table that the harness does not make right.
-        self.grey = {(0xA9, 0xE9)}
+        # The insides of boxes and arrows are copied from small pictures, and CopyBits picks
+        # another entry for AAAA AAAA AAAA and 9999 9999 CCCC than RGBForeColor does.
+        self.grey = {(0xA9, 0xB9), (0x20, 0x99)}
 
     def other_layer(self, i, rom, ours):
         """Where the Finder's windows are, the system does not paint the desktop."""
@@ -1153,16 +1168,16 @@ class Windows:
             if a[k] != b.get(k):
                 if isinstance(a[k], dict) and k in b: return f"window {k:g} " + "; ".join(f"{q}: {a[k][q]}/{b[k][q]}"[:400] for q in a[k] if a[k][q] != b[k][q])
                 return f"{k}: {a[k]}/{b.get(k)}"
-        p, q = bytes(mac.u.mem_read(self.SCREEN, self.ROW * self.H)), ours.peek(self.SCREEN, self.ROW * self.H)
-        if p != q:
+        for p, q, when in ((mac.held, bytes((ctypes.c_ubyte * (1024 * 480)).in_dll(ours.lib, "mouse_screen")), " while held"), (bytes(mac.u.mem_read(self.SCREEN, self.ROW * self.H)), ours.peek(self.SCREEN, self.ROW * self.H), "")):
+            if p is None or p == q: continue
             self.covered = set()
             for v in a.values():
-                if isinstance(v, dict) and v["flags"][0]: self.covered |= pixels(v["structure"], self.H, self.W)
+                if isinstance(v, dict) and v["flags"][0] and v["structure"]: self.covered |= pixels(v["structure"], self.H, self.W)
             d = [i for i, (c, e) in enumerate(zip(p, q)) if c != e and (c, e) not in self.grey and not self.other_layer(i, c, e)]
-            if not d: return None
+            if not d: continue
             rows, cols = [i // self.ROW for i in d], [i % self.ROW for i in d]
             self.shots = p, q
-            return f"{len(d)} pixels in {min(rows), min(cols), max(rows) + 1, max(cols) + 1}, first {rows[0], cols[0]}: {p[d[0]]:02x}/{q[d[0]]:02x}"
+            return f"{len(d)} pixels in {min(rows), min(cols), max(rows) + 1, max(cols) + 1}, first {rows[0], cols[0]}: {p[d[0]]:02x}/{q[d[0]]:02x}" + when
         return None
 
 
@@ -1249,7 +1264,7 @@ def windows(mac, ours, r, n, only, ready, system):
                 elif name == "GrowWindow": arena, call, ret = P(">4h", r.randrange(40, 90), r.randrange(50, 90), r.randrange(200, 500), r.randrange(200, 600)), (0xA92B, P(">Ihh", ARENA, v, h) + one), 4
                 else:
                     mac.call(0xA873, P(">I", d.long(0xD2C))); mac.call(0xA879, P(">I", d.long(0x9EE)))
-                    arena = P(">8h", min(r.randrange(0, 100), v), min(r.randrange(0, 100), h), r.randrange(200, 480), r.randrange(200, 640), r.randrange(0, 50), r.randrange(0, 50), r.randrange(300, 480), r.randrange(300, 640))
+                    arena = P(">8h", min(r.randrange(0, 100), v), min(r.randrange(0, 100), h), max(r.randrange(200, 480), v + 1), max(r.randrange(200, 640), h + 1), min(r.randrange(0, 50), v), min(r.randrange(0, 50), h), max(r.randrange(300, 480), v + 1), max(r.randrange(300, 640), h + 1))
                     call, ret = (0xA905, P(">IhIIhhI", 0, r.choice((0, 0, 1, 2)), ARENA + 8, ARENA, v, h, d.long(w + 114))), 4
             was = d.see(lambda q, n: bytes(mac.u.mem_read(q, n)))
             said = d.compare(*call, arena, ret=ret, script=script)
@@ -1446,6 +1461,133 @@ def menus(mac, ours, r, n, only, ready, system):
     return failed
 
 
+class Controls(Windows):
+    """A window with a few controls of the standard kinds."""
+    def __init__(self, mac, ours):
+        super().__init__(mac, ours)
+        stack, arena, w = self.new(0, 2, (40, 20, 460, 620), b"")
+        mac.call(w, stack, arena, ret=4); mac.call(0xA873, P(">I", self.AT))
+        self.clean = bytes(mac.mem[:0x1000000])
+
+    def control(self, r, kind=None):
+        """The arguments of NewControl."""
+        kind = r.choice((0, 0, 1, 2, 16, 16)) if kind is None else kind
+        t, l = r.randrange(0, 380), r.randrange(0, 480)
+        h, w = ((16, r.randrange(60, 200)) if r.random() < .5 else (r.randrange(60, 200), 16)) if kind == 16 else (r.choice((16, 18, 20, 20, 24)), r.randrange(100 if kind == 0 else 40, 130))        # a button's title has room
+        low = r.choice((0, 0, 0, 3, -5)); high = low + r.choice((0, 1, 10, 100, 300)) if kind == 16 else 1
+        value = r.randrange(low, high + 1) if kind == 16 else r.randrange(2)
+        title = b"" if kind == 16 else r.choice((b"OK", b"Cancel", b"Check me", b"A"))
+        return (P(">IhhhhHIII", 7, kind, high, 0 if kind < 16 else low, value, (r.random() < .85) << 8, ARENA + 16, ARENA, self.AT),
+                P(">4h", t, l, t + h, l + w) + bytes(8) + bytes([len(title)]) + title)
+
+    def setup(self, r, n):
+        ctypes.memmove(self.mac.mem, self.clean, len(self.clean)); self.mac.u.ctl_flush_tb()
+        self.have = []
+        for _ in range(n):
+            x = self.mac.call(0xA954, *self.control(r), ret=4)
+            if x is None: return False
+            self.have.append(struct.unpack(">I", x["out"][:4])[0])
+            if r.random() < .15: self.mac.call(0xA95D, P(">hI", 255, self.have[-1]))
+        return True
+
+    def see(self, peek):
+        long_ = lambda a: struct.unpack(">I", peek(a & 0xFFFFFF, 4))[0] & 0xFFFFFF
+        out, c, aux = {"port": long_(long_(self.mac.a5))}, long_(self.AT + 140), {}
+        at = lambda h: long_(h)
+        while c and len(out) < 12:
+            q = at(c)
+            rect, flags = struct.unpack(">4h", peek(q + 8, 8)), peek(q + 16, 2)
+            out[f"control {len(out) - 1}"] = dict(rect=rect, flags=(bool(flags[0]), flags[1]), values=struct.unpack(">3h", peek(q + 18, 6)), refcon=long_(q + 36), title=peek(q + 41, peek(q + 40, 1)[0]))
+            c = long_(q)
+        p = self.AT
+        out["text"] = peek(p + 68, 8), peek(p + 48, 10), peek(p + 36, 12), peek(p + 80, 8)
+        u = long_(long_(p + 122))
+        out["update"] = struct.unpack(f">{struct.unpack('>H', peek(u, 2))[0] // 2}h", peek(u, struct.unpack(">H", peek(u, 2))[0]))
+        return out
+
+    def compare(self, w, stack, arena, ret=0, script=(), handle=False):
+        got = self.both(w, stack, arena, ret, script)
+        if isinstance(got, str): return got
+        (x, y), mac, ours = got, self.mac, self.ours
+        a, b = self.see(lambda q, n: bytes(mac.u.mem_read(q, n))), self.see(ours.peek)
+        if x["sp"] != y["sp"]: return f"sp {x['sp']}/{y['sp']}"
+        if ret and not handle and x["out"][:ret] != y["out"][:ret]: return f"result {x['out'][:ret].hex()}/{y['out'][:ret].hex()}"
+        if x["arena"][128:160] != y["arena"][128:160]: return f"out {x['arena'][128:160].hex()}/{y['arena'][128:160].hex()}"
+        for k in a:
+            if a[k] != b.get(k): return f"{k}: " + (f"{a[k]}/{b.get(k)}" if not isinstance(a[k], dict) or k not in b else "; ".join(f"{q} {a[k][q]}/{b[k][q]}" for q in a[k] if a[k][q] != b[k][q]))
+        for p, q, when in ((mac.held, bytes((ctypes.c_ubyte * (1024 * 480)).in_dll(ours.lib, "mouse_screen")), " while held"), (bytes(mac.u.mem_read(self.SCREEN, self.ROW * self.H)), ours.peek(self.SCREEN, self.ROW * self.H), "")):
+            if p is None: continue
+            d = [i for i, (c, e) in enumerate(zip(p, q)) if c != e and (c, e) not in self.grey]
+            if d:
+                rows, cols = [i // self.ROW for i in d], [i % self.ROW for i in d]
+                self.shots = p, q
+                return f"{len(d)} pixels in {min(rows), min(cols), max(rows) + 1, max(cols) + 1}, first {rows[0], cols[0]}: {p[d[0]]:02x}/{q[d[0]]:02x}" + when
+        return None
+
+
+def controls(mac, ours, r, n, only, ready, system):
+    names = ("NewControl", "DisposeControl", "KillControls", "ShowControl", "HideControl", "MoveControl", "SizeControl", "HiliteControl", "GetCTitle", "SetCTitle", "GetCtlValue", "SetCtlValue", "SetMinCtl", "SetMaxCtl",
+             "TestControl", "FindControl", "DrawControls", "Draw1Control", "TrackControl", "DragControl", "GetCVariant", "SetCRefCon", "GetCRefCon")
+    if not system or not ready or (only and not set(only) & set(names)): return 0
+    mac.limit = 60000000
+    given = Resources(mac, system, lambda kind, rid: kind in (b"WDEF", b"CDEF", b"wctb", b"cctb", b"PAT ", b"itl2") or (kind in (b"pmap", b"pixs", b"clut") and rid < 0))
+    before = bytes(mac.mem[:0x1000000])
+    d, failed = Controls(mac, ours), 0
+    for i, ((kind, rid), h) in enumerate([q for q in given.have.items() if q[0][0] in (b"WDEF", b"CDEF", b"cctb")]): ours.lib.add_font(160 + i, struct.unpack(">I", kind)[0], rid, h)
+    ctypes.c_uint32.in_dll(ours.lib, "scroll_bars").value = given.have[b"CDEF", 1]
+    for name in names:
+        if only and name not in only: continue
+        bad = ran = 0
+        first = ""
+        for _ in range(n):
+            if not d.setup(r, r.randrange(1, 5)): first = first or f"ROM: {mac.bad}"; continue
+            k = r.randrange(len(d.have)); h = d.have[k]; at = d.at(h)
+            t, l, b, q = rect = struct.unpack(">4h", mac.u.mem_read(at + 8, 8))
+            low, high = struct.unpack(">2h", mac.u.mem_read(at + 20, 4))
+            one, ret, arena, script, more = P(">I", h), 0, b"", (), {}
+            inside = (r.randrange(t - 2, b + 2), r.randrange(l - 2, q + 2)) if r.random() < .9 else (r.randrange(400), r.randrange(600))
+            text = lambda t: bytes([len(t)]) + t
+            plain = {"DisposeControl": 0xA955, "ShowControl": 0xA957, "HideControl": 0xA958, "Draw1Control": 0xA96D}.get(name)
+            if plain: call = plain, one
+            elif name == "NewControl": (stack, arena), ret, more = d.control(r), 4, dict(handle=True); call = 0xA954, stack
+            elif name in ("KillControls", "DrawControls"): call = 0xA956 if name[0] == "K" else 0xA969, P(">I", d.AT)
+            elif name == "MoveControl": call = 0xA959, P(">hhI", r.randrange(0, 380), r.randrange(0, 480), h)
+            elif name == "SizeControl": call = 0xA95C, P(">hhI", *((b - t, r.randrange(60, 200)) if q - l > 16 else (r.randrange(60, 200), 16)), h)
+            elif name == "HiliteControl": call = 0xA95D, P(">hI", r.choice((0, 255, 255, 254, 10, 11)), h)
+            elif name == "GetCTitle": call = 0xA95E, P(">I", ARENA + 128) + one
+            elif name == "SetCTitle": call, arena = (0xA95F, P(">I", ARENA) + one), text(r.choice((b"New", b"Another title", b"")))
+            elif name == "GetCtlValue": call, ret = (r.choice((0xA960, 0xA961, 0xA962)), one), 2
+            elif name in ("SetCtlValue", "SetMinCtl", "SetMaxCtl"): call = {"C": 0xA963, "i": 0xA964, "a": 0xA965}[name[3] if name[3] == "C" else name[4]], P(">hI", r.choice((low, high, r.randrange(low - 3, high + 4))), h)
+            elif name == "TestControl": call, ret = (0xA966, P(">hh", *inside) + one), 2
+            elif name == "FindControl": call, ret, more = (0xA96C, P(">IIhh", ARENA + 128, d.AT, *inside)), 2, {}
+            elif name == "GetCVariant": call, ret = (0xA809, one), 2
+            elif name == "SetCRefCon": call = 0xA95B, P(">I", r.getrandbits(24)) + one
+            elif name == "GetCRefCon": call, ret = (0xA95A, one), 4
+            else:
+                if mac.u.mem_read(at + 16, 2) != b"\xff\0": continue
+                inside = r.randrange(t, b), r.randrange(l, q)
+                script = [(inside[0] + 40, inside[1] + 20)]             # on the screen
+                for _ in range(r.randrange(0, 4)): script.append((script[-1][0] + r.randrange(-12, 13), script[-1][1] + r.randrange(-12, 13)))
+                script = [q for q in script for _ in (0, 1)]
+                if name == "TrackControl": call, ret = (0xA968, P(">Ihh", 0, *inside) + one), 2
+                else: call, arena = (0xA967, P(">hIIhhI", 0, ARENA + 8, ARENA, *inside, h)), P(">8h", 0, 0, 400, 590, 0, 0, 400, 590)
+            said = d.compare(*call, arena, ret=ret, script=script, **more)
+            ran += 1
+            if said:
+                bad += 1
+                if not first or len(said) < len(first) - 60:
+                    kind = struct.unpack(">h", mac.call(0xA809, one, ret=2)["out"][:2])[0] if name not in ("DisposeControl", "KillControls") else "?"
+                    first = f"{said}  [{call[1].hex()} arena {arena[:32]} {script or ''}; kind {kind} {rect} {low}-{high}, {k} of {len(d.have)}]"
+                    d.keep = d.before, getattr(d, "shots", None)
+        failed += bool(bad or not ran)
+        print(f"{name:16} {ran - bad}/{ran}" + (f"  {first[:900]}" if bad or not ran else ""))
+        if bad and os.environ.get("SHOTS") and d.keep[1]:
+            open(os.environ["SHOTS"] + "/" + name + ".raw", "wb").write(d.keep[0] + b"".join(d.keep[1]))
+    ctypes.memmove(mac.mem, before, len(before)); mac.u.ctl_flush_tb()
+    mac.limit = Mac.limit
+    return failed
+
+
 def box_of(r):
     t, l = r.randrange(-20, 200), r.randrange(-20, 300)
     return t, l, t + r.randrange(-1, 150), l + r.randrange(-1, 150)
@@ -1493,6 +1635,7 @@ def main():
             for i, ((kind, rid), h) in enumerate(fonts.have.items()): ours.lib.add_font(i, struct.unpack(">I", kind)[0], rid, h)
         failed += windows(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system)
         failed += menus(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system)
+        failed += controls(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system)
         failed += regions(mac, ours, random.Random(a.seed), a.n, a.only)
         failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += colours(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)

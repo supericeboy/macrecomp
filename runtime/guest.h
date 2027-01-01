@@ -4,6 +4,7 @@
 #define MACRECOMP_GUEST_H
 
 #include "macrecomp/window.h"
+#include "macrecomp/colour.h"
 #include "macrecomp/m68k.h"
 
 #ifdef __GNUC__
@@ -80,6 +81,13 @@ static void use_colour(uint16_t w, Rgb c)
 static void fore(Rgb c) { use_colour(0xAA14, c); }
 static void back(Rgb c) { use_colour(0xAA15, c); }
 static const Rgb Black = { { 0, 0, 0 } }, White = { { 0xFFFF, 0xFFFF, 0xFFFF } };
+
+static Rgb halfway(Rgb a, Rgb ground)            /* what the device has nearest to half way between them */
+{
+    const Colour half = { (uint16_t)((a.v[0] + ground.v[0] + 1) / 2), (uint16_t)((a.v[1] + ground.v[1] + 1) / 2), (uint16_t)((a.v[2] + ground.v[2] + 1) / 2) };
+    const Colour c = cl_colour(cl_pixel(half));
+    return (Rgb){ { c.red, c.green, c.blue } };
+}
 
 typedef struct { int top, left, bottom, right; } Box;
 

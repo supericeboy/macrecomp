@@ -265,6 +265,13 @@ static void round_shape(Shape *s, int top, int left, int bottom, int right, int 
     rows_add(&r, bottom, NULL, 0);
 }
 
+void dr_round(uint32_t region, int top, int left, int bottom, int right, int width, int height)
+{
+    static Shape s;
+    round_shape(&s, top, left, bottom, right, width, height, 0);
+    shape_write(&s, region);
+}
+
 static int ascending(const void *a, const void *b) { return *(const int16_t *)a - *(const int16_t *)b; }
 
 static void poly_shape(Shape *s, uint32_t at)

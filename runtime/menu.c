@@ -5,7 +5,6 @@
  * System file, and is compared with them by tools/rom_check.py. */
 #include "guest.h"
 #include "macrecomp/menu.h"
-#include "macrecomp/colour.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -246,12 +245,6 @@ static void item_colours(int id, int item, Rgb out[4])
     if (colour_entry(id, 0, c)) { out[NAME] = out[MARKS] = out[KEYS] = c[2]; out[GROUND] = c[3]; }
     if (item && colour_entry(id, item, c)) { out[MARKS] = c[0]; out[NAME] = c[1]; out[KEYS] = c[2]; out[GROUND] = c[3]; }
 }
-static Rgb dimmed(Rgb a, Rgb ground)            /* what the device has nearest to half way between them */
-{
-    const Colour half = { (uint16_t)((a.v[0] + ground.v[0] + 1) / 2), (uint16_t)((a.v[1] + ground.v[1] + 1) / 2), (uint16_t)((a.v[2] + ground.v[2] + 1) / 2) };
-    const Colour c = cl_colour(cl_pixel(half));
-    return (Rgb){ { c.red, c.green, c.blue } };
-}
 static void normal_colours(void) { fore(Black); back(White); }
 
 /* ---- the bar ---- */
@@ -271,7 +264,7 @@ static void draw_title(int i, int lit)
     const int left = left_of(i), width = text_width(deref(h) + TITLE), base = 14;
     bar_colours(menu_id(h), &name, &ground);
     fore(lit ? name : ground); fill(1, left - 1, rd(MBAR_HEIGHT) - 1, left + width + TITLE_SPACE + 4);
-    fore(!enabled(h, 0) ? dimmed(name, ground) : lit ? ground : name);
+    fore(!enabled(h, 0) ? halfway(name, ground) : lit ? ground : name);
     back(lit ? name : ground);
     text_at(base, left + 8, deref(h) + TITLE);
     normal_colours();
@@ -302,7 +295,7 @@ static void draw_bar(void)
     for (int i = 0; i < menus(); i++) if (!is_system(menu_at(i))) {
         const uint32_t h = menu_at(i);
         bar_colours(menu_id(h), &name, &ground);
-        fore(enabled(h, 0) ? name : dimmed(name, ground)); back(ground);
+        fore(enabled(h, 0) ? name : halfway(name, ground)); back(ground);
         text_at(14, left_of(i) + 8, deref(h) + TITLE);
     }
     normal_colours();
@@ -386,10 +379,10 @@ static void draw_item(uint32_t h, int i, int top, const Box r, int lit)
     lit = lit && on;
     fore(lit ? c[NAME] : c[GROUND]); fill(top, r.left, top + height, r.right);
     const Rgb ground = lit ? c[NAME] : c[GROUND];
-#define SHOWN(part) (lit ? c[GROUND] : on ? c[part] : dimmed(c[part], c[GROUND]))
+#define SHOWN(part) (lit ? c[GROUND] : on ? c[part] : halfway(c[part], c[GROUND]))
     back(ground);
     if (m68k_r8(item + 1) == '-') {
-        fore(dimmed(c[NAME], c[GROUND])); fill(top + height / 2, r.left, top + height / 2 + 1, r.right);
+        fore(halfway(c[NAME], c[GROUND])); fill(top + height / 2, r.left, top + height / 2 + 1, r.right);
         return;
     }
     if (mark && key != HIERARCHICAL) { fore(SHOWN(MARKS)); push16(r.left + 2); push16(base); mr_toolbox(0xA893); push16(mark); mr_toolbox(0xA883); }

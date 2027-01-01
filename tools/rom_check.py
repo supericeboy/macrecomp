@@ -60,7 +60,8 @@ class Mac:
         STACK=struct.unpack('>I',s.ram0[0x908:0x90C])[0]-0x100          # CurStackBase
         s.bad=None
         def un(u,acc,a,n,v,_):                      # 24-bit Memory Manager: flags in the high byte of a pointer
-            if a>>24 in (0x20,0x40,0x60,0x80,0xA0,0xC0,0xE0) and a>>20!=0x408: u.mem_map_ptr(a&0xFF000000,0x800000 if a>>24==0x40 else 0x1000000,UC_PROT_ALL,p); return True
+            if a>>24 in (*range(1,16),0x20,0x40,0x60,0x80,0xA0,0xC0,0xE0) and a>>20!=0x408:     # or a window's variation
+                u.mem_map_ptr(a&0xFF000000,0x800000 if a>>24==0x40 else 0x1000000,UC_PROT_ALL,p); return True
             s.bad=f'access {a:x} at {u.reg_read(UC_M68K_REG_PC):x}'; return False
         def intr(u,n,_):
             pc=u.reg_read(UC_M68K_REG_PC); sp=u.reg_read(UC_M68K_REG_A7); op=bytes(u.mem_read(pc,4))
@@ -211,6 +212,8 @@ class Ours:
                     # handles for region.c: 64 slots of 32 KB
                     "static uint32_t fonts[256][3]; void add_font(int i,uint32_t t,int id,uint32_t h){ fonts[i][0]=t; fonts[i][1]=(uint32_t)id; fonts[i][2]=h; }\n"
                     "uint32_t mr_resource(uint32_t t,int id){ for (int i=0;i<256;i++) if (fonts[i][0]==t && fonts[i][1]==(uint32_t)id) return fonts[i][2]; return 0; }\n"
+                    "static uint32_t palette; static int slots[256], changed; void set_palette(uint32_t p,int *s,int n){ palette=p; for(int i=0;i<n;i++) slots[i]=s[i]; }\n"
+                    "uint32_t mr_palette(uint32_t w){ (void)w; return palette; } int mr_palette_index(uint32_t p,int i){ return p==palette ? slots[i] : -1; } void mr_device_changed(void){ changed++; }\n"
                     "static int used; uint32_t mr_handle_new(uint32_t n){ (void)n; uint32_t h=0xD00000+4*used; m68k_w32(h,0xD01000+0x8000*(used++%64)); return h; }\n"
                     "int mr_handle_resize(uint32_t h,uint32_t n){ if (h && h<0xD00000) { uint32_t to=0xD01000+0x8000*(used++%64), at=m68k_r32(h);"
                     "    for (uint32_t i=0;i<n;i+=2) m68k_w16(to+i,m68k_r16(at+i)); m68k_w32(h,to); } return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; } static uint32_t big, big_size; void set_size(uint32_t h,uint32_t n){ big=h; big_size=n; } uint32_t mr_handle_size(uint32_t h){ return h==big ? big_size : 8; }\n")
@@ -712,6 +715,69 @@ def copying(mac, ours, r, n, only):
     return sum(good != ran for good, ran in tally.values())
 
 
+def palettes(mac, ours, r, n, only):
+    """With a colour window on the screen, whose palette the ROM has given entries of the device."""
+    names = {"PmForeColor": 0xAA97, "PmBackColor": 0xAA98, "Entry2Index": 0xAAA2, "GetEntryColor": 0xAA9B, "AnimatePalette": 0xAA9A, "Index2Color": 0xAA34, "GetDeviceList": 0xAA29,
+             "GetMainDevice": 0xAA2A, "GetGDevice": 0xAA32, "GetNextDevice": 0xAA2B, "TestDeviceAttribute": 0xAA2C}
+    if only and not set(only) & set(names): return 0
+    d, failed, u, WINDOW, COUNT = Drawing(mac, ours), 0, mac.u, 0xC51000, 40
+    try: u.mem_map(0xF9000000, 0x1000000)               # the screen; nobody looks at it
+    except UcError: pass
+    x = mac.call(0xAA45, P(">IHIHHIII", 0, 0, 0xFFFFFFFF, 2, 0x100, ARENA + 16, ARENA, WINDOW), P(">4h", 60, 60, 300, 400) + bytes(8) + b"\x01w", ret=4)
+    pal = struct.unpack(">I", mac.call(0xAA91, P(">hhIh", 0, 2, 0, COUNT), ret=4)["out"][:4])[0]
+    mac.call(0xAA95, P(">HII", 0x100, pal, WINDOW))
+    clean = bytes(mac.mem[:0x1000000])
+    d.port, d.depth, d.row = WINDOW, 8, 128
+    for name, w in names.items():
+        if only and name not in only: continue
+        bad = ran = 0
+        first = ""
+        for k in range(n):
+            if k % 20 == 0:
+                ctypes.memmove(mac.mem, clean, len(clean)); u.ctl_flush_tb()
+                d.fresh = clean
+                usages = [r.choice((0, 2, 4, 4, 8, 12)) for _ in range(COUNT)]
+                u.mem_write(d.at(pal) + 16, b"".join(P(">3Hhhhi", *colour(r, d), v, r.choice((0, 0, 3000)), 0, 0) for v in usages))
+                mac.call(0xAA94, P(">I", WINDOW)); mac.call(0xA873, P(">I", WINDOW))
+                slots = []
+                for i in range(COUNT):
+                    slot = struct.unpack(">H", u.mem_read(d.at(pal) + 16 + 16 * i + 12, 2))[0]
+                    slots.append(slot & 255 if slot & 0x8000 else -1)
+                ours.lib.set_palette(pal, (ctypes.c_int * COUNT)(*slots), COUNT)
+                ready = bytes(mac.mem[:0x1000000])
+            ctypes.memmove(mac.mem, ready, len(ready))
+            i, ret, arena, d0 = r.randrange(COUNT), 0, b"", 0
+            if name.startswith("Pm"): args = P(">h", i)
+            elif name == "Entry2Index": args, ret = P(">h", i), 4
+            elif name == "GetEntryColor": args = P(">IhI", ARENA, i, pal)
+            elif name == "Index2Color": args = P(">II", ARENA, r.randrange(256))
+            elif name == "AnimatePalette":
+                m = r.randrange(1, 30)
+                u.mem_write(d.at(d.table), P(">IHH", 5, 0, m - 1) + b"".join(P(">4H", q, *colour(r, d)) for q in range(m)))
+                args = P(">hhhII", r.randrange(0, 40), i, r.randrange(m), d.table, WINDOW)
+            elif name == "GetNextDevice": args, ret = P(">I", d.long(0x8A4)), 4
+            elif name == "TestDeviceAttribute": args, ret = P(">hI", r.randrange(16), d.long(0x8A4)), 2
+            else: args, ret = b"", 4
+            if name[:2] in ("Pm", "En") and usages[i] & 4 and slots[i] < 0: continue         # the device had none left: refused
+            ours.poke(0, mac.mem[:0x1000000])
+            x, y = mac.call(w, args, arena, ret=ret), ours.call(w, args, arena, ret=ret)
+            if x is None: first = first or f"ROM: {mac.bad}"; continue
+            ran += 1
+
+            def see(q, peek):
+                entries = peek(d.at(pal), 16 + 16 * COUNT)
+                return (q["sp"], q["out"][:1 if ret == 2 else ret], q["arena"][:16], peek(WINDOW + 36, 12), peek(WINDOW + 80, 8), b"".join(entries[16 + 16 * j:26 + 16 * j] for j in range(COUNT)),
+                        b"".join(peek(d.device_table + 10 + 8 * j, 6) for j in range(256)))
+            p, q = see(x, lambda a, k: bytes(u.mem_read(a, k))), None if y is None else see(y, ours.peek)
+            if p != q:
+                bad += 1
+                first = first or f"entry {i} usage {usages[i]} slot {slots[i]}: " + ("not done" if q is None else " ".join(f"{g}/{h}" if isinstance(g, int) else f"{len(g)}: {[(j, g[j:j + 2].hex(), h[j:j + 2].hex()) for j in range(0, len(g), 2) if g[j:j + 2] != h[j:j + 2]][:5]}" for g, h in zip(p, q) if g != h))
+        failed += bool(bad or not ran)
+        print(f"{name:20} {ran - bad}/{ran}" + (f"  {first[:500]}" if bad or not ran else ""))
+    ctypes.memmove(mac.mem, clean, len(clean))
+    return failed
+
+
 def packed(row, wide):
     """A row as PackBits would have it, or another way to say the same."""
     out, i = b"", 0
@@ -754,7 +820,7 @@ def pictures(mac, ours, r, n, only):
             return P(">4h", t, l, t + r.randrange(-1, 50), l + r.randrange(-1, 50))
         pat = lambda: r.choice((b"\xff" * 8, b"\xaa\x55" * 4, r.randbytes(8)))
         what = "images" if images else "shapes"
-        if r.random() < .9: op(1, r.choice((P(">H4h", 10, y, x, y + H, x + W), P(">H4h", 10, -30000, -30000, 30000, 30000), region())))
+        if r.random() < .9: op(1, r.choice((P(">H4h", 10, y, x, y + H, x + W), P(">H4h", 10, -32767, -32767, 32767, 32767), region())))
         for _ in range(r.randrange(1, 8)):
             if images and r.random() < .5:
                 depth = r.choice((1, 1, 2, 4, 8, 8)) if two else 1
@@ -895,6 +961,7 @@ def main():
         failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += colours(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += copying(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
+        failed += palettes(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += pictures(mac, ours, random.Random(a.seed), a.n // 5 or 1, a.only)
         failed += texts(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only, a.fonts)
         failed += drawing(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only)

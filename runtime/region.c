@@ -113,10 +113,13 @@ int shape_write(const Shape *s, uint32_t h)
     return 1;
 }
 
+/* Stays within what a region can hold: one that covers everything still does. */
+static int16_t moved(int v, int by) { v += by; return (int16_t)(v > END - 1 ? END - 1 : v < -END ? -END : v); }
+
 void shape_offset(Shape *s, int dh, int dv)
 {
-    for (int i = 0; i < s->nrows; i++) s->row[i] = (int16_t)(s->row[i] + dv);
-    for (int i = 0; i < s->ncols; i++) s->col[i] = (int16_t)(s->col[i] + dh);
+    for (int i = 0; i < s->nrows; i++) s->row[i] = moved(s->row[i], dv);
+    for (int i = 0; i < s->ncols; i++) s->col[i] = moved(s->col[i], dh);
 }
 
 /* a xor b, both ascending; the result too. */

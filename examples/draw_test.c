@@ -18,6 +18,9 @@ uint32_t mr_handle_new(uint32_t n) { (void)n; const uint32_t h = handles; handle
 int mr_handle_resize(uint32_t h, uint32_t n) { return h && n <= 0x1000; }
 void mr_handle_dispose(uint32_t h) { (void)h; }
 uint32_t mr_handle_size(uint32_t h) { (void)h; return 8; }
+uint32_t mr_palette(uint32_t window) { (void)window; return 0; }
+int mr_palette_index(uint32_t palette, int entry) { (void)palette; (void)entry; return -1; }
+void mr_device_changed(void) {}
 
 enum { STACK = 0x9000, A5 = 0xA000, GLOBALS = 0xA100, PORT = 0xA200, RECT = 0xA400, BITS = 0x8000, ROW = 8 };
 static int failures;

@@ -154,6 +154,83 @@ static Colour classic(uint32_t c)
     return c & 1 ? black : white;
 }
 
+/* ---- palettes ---- */
+enum { TOLERANT = 2, ANIMATED = 4, EXPLICIT = 8 };
+
+static uint32_t palette_entry(uint32_t palette, int i) { return m68k_r32(palette) + 16 + 16 * (uint32_t)i; }
+
+/* What an entry of the palette in use is shown as. 0: left to the host. */
+static int entry_pixel(int i, uint32_t *pixel, Colour *colour)
+{
+    const uint32_t palette = mr_palette(0), table = cl_device_table();
+    if (!palette || !table || i < 0 || i >= (int)m68k_r16(m68k_r32(palette))) return 0;
+    const uint32_t entry = palette_entry(palette, i);
+    const int usage = (int)m68k_r16(entry + 6) & 0x7FFF, own = mr_palette_index(palette, i);
+    if (usage & ~(TOLERANT | ANIMATED | EXPLICIT)) return 0;
+    if (usage == (EXPLICIT | TOLERANT)) return 0;
+    if ((usage & ANIMATED) && own < 0) return 0;
+    if (usage & EXPLICIT) *pixel = (uint32_t)i & m68k_r16(table + 6);
+    else if (usage & ANIMATED) *pixel = (uint32_t)own;
+    else *pixel = cl_pixel(cl_read(entry));
+    *colour = cl_colour(*pixel);
+    return 1;
+}
+
+static int palette_trap(uint16_t w)
+{
+    const uint32_t port = m68k_r32(m68k_r32(M.a[5]));
+    uint32_t pixel;
+    Colour c;
+    switch (w) {
+    case 0xAA97: case 0xAA98: {                                 /* PmForeColor, PmBackColor */
+        if ((m68k_r16(port + PORT_VERSION) & 0xC000) != 0xC000 || m68k_r32(port + PIC_SAVE)) return 0;
+        if (!entry_pixel((int16_t)m68k_r16(SP), &pixel, &c)) return 0;
+        SP += 2;
+        write(port + (w == 0xAA97 ? FG_RGB : BK_RGB), c);
+        m68k_w32(port + (w == 0xAA97 ? FG_COLOR : BK_COLOR), pixel);
+        return 1;
+    }
+    case 0xAAA2:                                                /* PaletteDispatch: Entry2Index */
+        if ((M.d[0] & 0xFFFF) != 0 || !entry_pixel((int16_t)m68k_r16(SP), &pixel, &c)) return 0;
+        SP += 2;
+        m68k_w32(SP, pixel);
+        return 1;
+    case 0xAA9B: {                                              /* GetEntryColor(palette, entry, &colour) */
+        const uint32_t to = m68k_r32(SP), palette = m68k_r32(SP + 6);
+        const int i = (int16_t)m68k_r16(SP + 4);
+        if (!palette || i < 0 || i >= (int)m68k_r16(m68k_r32(palette))) return 0;
+        SP += 10;
+        write(to, cl_read(palette_entry(palette, i)));
+        return 1;
+    }
+    case 0xAA9A: {                                              /* AnimatePalette(window, table, from, entry, count) */
+        int count = (int16_t)m68k_r16(SP);
+        const int entry = (int16_t)m68k_r16(SP + 2), from = (int16_t)m68k_r16(SP + 4);
+        const uint32_t handle = m68k_r32(SP + 6), window = m68k_r32(SP + 10), palette = mr_palette(window), device = cl_device_table();
+        if (!window || !palette || !handle || !device || entry < 0 || from < 0) return 0;
+        const uint32_t table = m68k_r32(handle);
+        if (count > (int)m68k_r16(table + 6) + 1 - from) count = (int)m68k_r16(table + 6) + 1 - from;
+        if (count > (int)m68k_r16(m68k_r32(palette)) - entry) count = (int)m68k_r16(m68k_r32(palette)) - entry;
+        SP += 14;
+        for (int i = 0; i < count; i++) {
+            const uint32_t to = palette_entry(palette, entry + i);
+            if (!(m68k_r16(to + 6) & ANIMATED)) continue;
+            const int own = mr_palette_index(palette, entry + i);
+            c = cl_read(table + 10 + 8 * (uint32_t)(from + i));
+            const Colour old = cl_read(to);             /* only what a screen shows: the rest tells entries apart */
+            c.red = (uint16_t)((c.red & 0xFF00) | (old.red & 0xFF));
+            c.green = (uint16_t)((c.green & 0xFF00) | (old.green & 0xFF));
+            c.blue = (uint16_t)((c.blue & 0xFF00) | (old.blue & 0xFF));
+            write(to, c);
+            if (own >= 0) write(device + 10 + 8 * (uint32_t)own, c);
+        }
+        mr_device_changed();
+        return 1;
+    }
+    default: return 0;
+    }
+}
+
 /* ---- the traps ---- */
 static int colour_trap(uint16_t w)
 {
@@ -162,6 +239,21 @@ static int colour_trap(uint16_t w)
     if (w == 0xAA33) {                                          /* Color2Index */
         const Colour c = cl_read(pop32());
         m68k_w32(SP, cl_pixel(c));
+        return 1;
+    }
+    if (w == 0xAA34) {                                          /* Index2Color */
+        const uint32_t to = pop32();
+        write(to, cl_colour(pop32()));
+        return 1;
+    }
+    /* What device there is: GetDeviceList, GetMainDevice, GetNextDevice, TestDeviceAttribute, GetGDevice. */
+    if (w == 0xAA29 || w == 0xAA2A || w == 0xAA32) { m68k_w32(SP, m68k_r32(w == 0xAA29 ? 0x8A8 : w == 0xAA2A ? 0x8A4 : THE_DEVICE)); return 1; }
+    if (w == 0xAA2B) { const uint32_t device = pop32(); m68k_w32(SP, m68k_r32(m68k_r32(device) + 30)); return 1; }
+    if (w == 0xAA2C) {
+        const uint32_t bit = m68k_r16(SP) & 15;
+        SP += 2;
+        const uint32_t device = pop32();
+        m68k_w8(SP, m68k_r16(m68k_r32(device) + 20) >> bit & 1);
         return 1;
     }
     if (m68k_r32(port + PIC_SAVE)) return 0;
@@ -194,7 +286,7 @@ int cl_trap(uint16_t word)
     const uint32_t sp = SP, ret = m68k_r32(SP);
     if ((w & 0xFB00) != 0xAA00 && w != 0xA862 && w != 0xA863) return 0;
     if (word & 0x0400) SP += 4;
-    if (!colour_trap(w)) { SP = sp; return 0; }
+    if (!colour_trap(w) && !palette_trap(w)) { SP = sp; return 0; }
     if (word & 0x0400) { SP -= 4; m68k_w32(SP, ret); }
     return 1;
 }

@@ -56,10 +56,11 @@ void shape_rect(Shape *s, int top, int left, int bottom, int right)
     shape_row(s, bottom, c, 2);
 }
 
-void shape_read(Shape *s, uint32_t h)
+void shape_read(Shape *s, uint32_t h) { shape_read_at(s, m68k_r32(h)); }
+
+void shape_read_at(Shape *s, uint32_t at)
 {
     int16_t c[2048];
-    uint32_t at = m68k_r32(h);
     const uint32_t size = m68k_r16(at), end = at + size;
     shape_clear(s);
     if (size <= 10) { shape_rect(s, rd(at + 2), rd(at + 4), rd(at + 6), rd(at + 8)); return; }

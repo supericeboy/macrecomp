@@ -213,7 +213,7 @@ class Ours:
                     "uint32_t mr_resource(uint32_t t,int id){ for (int i=0;i<256;i++) if (fonts[i][0]==t && fonts[i][1]==(uint32_t)id) return fonts[i][2]; return 0; }\n"
                     "static int used; uint32_t mr_handle_new(uint32_t n){ (void)n; uint32_t h=0xD00000+4*used; m68k_w32(h,0xD01000+0x8000*(used++%64)); return h; }\n"
                     "int mr_handle_resize(uint32_t h,uint32_t n){ if (h && h<0xD00000) { uint32_t to=0xD01000+0x8000*(used++%64), at=m68k_r32(h);"
-                    "    for (uint32_t i=0;i<n;i+=2) m68k_w16(to+i,m68k_r16(at+i)); m68k_w32(h,to); } return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; } uint32_t mr_handle_size(uint32_t h){ (void)h; return 8; }\n")
+                    "    for (uint32_t i=0;i<n;i+=2) m68k_w16(to+i,m68k_r16(at+i)); m68k_w32(h,to); } return h && n<=0x8000; } void mr_handle_dispose(uint32_t h){ (void)h; } static uint32_t big, big_size; void set_size(uint32_t h,uint32_t n){ big=h; big_size=n; } uint32_t mr_handle_size(uint32_t h){ return h==big ? big_size : 8; }\n")
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", f'-DMACRECOMP_HOST="{host}"', "-I" + ROOT + "/include", src,
                         ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
@@ -712,6 +712,108 @@ def copying(mac, ours, r, n, only):
     return sum(good != ran for good, ran in tally.values())
 
 
+def packed(row, wide):
+    """A row as PackBits would have it, or another way to say the same."""
+    out, i = b"", 0
+    while i < len(row):
+        n = 1
+        while i + n < len(row) and n < 128 and row[i + n] == row[i]: n += 1
+        if n > 2: out += bytes([257 - n, row[i]])
+        else:
+            n = 1
+            while i + n < len(row) and n < 128 and row[i + n:i + n + 3] != row[i + n:i + n + 1] * 3: n += 1
+            out += bytes([n - 1]) + row[i:i + n]
+        i += n
+    return P(">H" if wide else ">B", len(out)) + out
+
+
+def pictures(mac, ours, r, n, only):
+    if only and "DrawPicture" not in only: return 0
+    d, tally, first = Drawing(mac, ours), {}, {}
+    handle = mac.call(0xA122, d0=60000)["a0"]
+    d.fresh = bytes(mac.mem[:0x1000000])
+    for _ in range(n):
+        d.setup(r)
+        if d.port == d.OLD or d.depth > 8: continue
+        device_colours(d, r)
+        two, images = r.random() < .7, r.random() < .6
+        H, W = r.randrange(10, 110), r.randrange(10, 110)
+        y, x = r.choice(((0, 0), (r.randrange(-50, 50), r.randrange(-50, 50))))
+        ops, drawn = [], set()
+
+        def op(code, data=b""):
+            b = (P(">H", code) if two else bytes([code])) + data
+            ops.append(b + b"\0" * (two and len(b) & 1))
+
+        def region():
+            d.ragged(r, d.b, 60); mac.call(0xA8E0, P(">hhI", y + 20, x + 20, d.b))
+            return bytes(mac.u.mem_read(d.at(d.b), struct.unpack(">H", mac.u.mem_read(d.at(d.b), 2))[0]))
+
+        def rect():
+            t, l = y + r.randrange(-5, H), x + r.randrange(-5, W)
+            return P(">4h", t, l, t + r.randrange(-1, 50), l + r.randrange(-1, 50))
+        pat = lambda: r.choice((b"\xff" * 8, b"\xaa\x55" * 4, r.randbytes(8)))
+        what = "images" if images else "shapes"
+        if r.random() < .9: op(1, r.choice((P(">H4h", 10, y, x, y + H, x + W), P(">H4h", 10, -30000, -30000, 30000, 30000), region())))
+        for _ in range(r.randrange(1, 8)):
+            if images and r.random() < .5:
+                depth = r.choice((1, 1, 2, 4, 8, 8)) if two else 1
+                h, w = r.randrange(1, 40), r.randrange(1, 40)
+                row = (w * depth + 15) // 16 * 2 + 2 * r.randrange(2)
+                data = b"".join(r.choice((bytes(row), r.randbytes(row), (r.randbytes(1) * (row // 2 + 1) + r.randbytes(row))[:row])) for _ in range(h))
+                sy, sx = r.randrange(-9, 9), r.randrange(-9, 9)
+                masked = r.random() < .2
+                head = P(">H4h", row | (0x8000 if depth > 1 else 0), sy, sx, sy + h, sx + w)
+                if depth > 1:
+                    head += bytes(8) + P(">II", 0x480000, 0x480000) + P(">4h", 0, depth, 1, depth) + bytes(12)
+                    k = 1 << depth
+                    head += P(">IHH", r.choice((d.long(d.device_table), 999)) if depth == 8 else 999, 0, k - 1) + b"".join(P(">4H", i, *colour(r, d)) for i in range(k))
+                t, l = y + r.randrange(-5, H), x + r.randrange(-5, W)
+                h1, w1 = r.randrange(1, h + 1), r.randrange(1, w + 1)
+                oy, ox = r.randrange(0, h - h1 + 1), r.randrange(0, w - w1 + 1)
+                mode = r.choice((0, 0, 1, 2, 3, 5, 6, 7))
+                head += P(">4h4hH", sy + oy, sx + ox, sy + oy + h1, sx + ox + w1, t, l, t + h1, l + w1, mode) + (region() if masked else b"")
+                raw = row < 8
+                rows = [data[i:i + row] for i in range(0, len(data), row)]
+                op((0x90 if raw else 0x98) + masked, head + b"".join(q if raw or row < 8 else packed(q, row > 250) for q in rows))
+                continue
+            k = r.randrange(12)
+            if k == 0: op(9, pat())
+            elif k == 1: op(2, pat())
+            elif k == 2: op(0xA, pat())
+            elif k == 3: op(7, P(">hh", r.randrange(0, 5), r.randrange(0, 5)))
+            elif k == 4: op(8, P(">h", r.randrange(8, 16)))
+            elif k == 5 and not images and two and d.depth == 8: op(r.choice((0x1A, 0x1B)), P(">3H", *colour(r, d)))
+            elif k == 6: op(0xB, P(">hh", r.randrange(0, 20), r.randrange(0, 20)))
+            elif k == 7: op(0xC, P(">hh", r.randrange(-5, 6), r.randrange(-5, 6)))
+            elif k == 8: op(0xA1, P(">HH", 100, 5) + b"hello")
+            elif k == 9:
+                op(0x20, P(">4h", y + r.randrange(H), x + r.randrange(W), y + r.randrange(H), x + r.randrange(W)))
+                if r.random() < .5: op(0x21, P(">2h", y + r.randrange(H), x + r.randrange(W)))
+                if r.random() < .5: op(0x22, P(">2h2b", y + r.randrange(H), x + r.randrange(W), r.randrange(-20, 20), r.randrange(-20, 20)))
+                if r.random() < .5: op(0x23, P(">2b", r.randrange(-20, 20), r.randrange(-20, 20)))
+            else:
+                kind = r.choice((0x30, 0x40, 0x50))
+                same = kind in drawn and r.random() < .3        # the last one again
+                if kind == 0x40 and not drawn & {0x40}: op(0xB, P(">hh", 9, 12))
+                drawn.add(kind)
+                op(kind + r.randrange(5) + 8 * same, b"" if same else rect())
+        op(0xFF)
+        data = P(">H4h", 0, y, x, y + H, x + W) + (P(">HHH", 0x11, 0x2FF, 0xC00) + P(">hh5I", -1, -1, 0, 0, 0, 0, 0) if two else b"\x11\x01") + b"".join(ops)
+        mac.u.mem_write(d.at(handle), data)
+        ours.lib.set_size(handle, len(data))
+        t, l = d.origin[0] + r.randrange(-10, 60), d.origin[1] + r.randrange(-10, 60)
+        a, b = d.both(0xA8F6, P(">II", ARENA, handle), P(">4h", t, l, t + H, l + W))
+        k = f"{what}, version {2 if two else 1}" + (", shallow" if d.depth < 8 else "")      # less deep than its device
+        q = tally.setdefault(k, [0, 0]); q[1] += 1
+        if a is not None and b is not None and a == b: q[0] += 1
+        elif k not in first or len(ops) < first[k][0]:
+            first[k] = len(ops), f"depth {d.depth} dst {t, l} frame {y, x, H, W} origin {d.origin} ops {[o[:14].hex() for o in ops]}: " + (f"ROM: {mac.bad}" if a is None else "not done" if b is None else d.differ(a, b))
+    for k, (good, ran) in sorted(tally.items()):
+        print(f"DrawPicture {k:28} {good}/{ran}" + (f"  {first[k][1][:700]}" if good != ran else ""))
+    return sum(good != ran for good, ran in tally.values())
+
+
 TEXT_FONTS = [(0, 12), (3, 9), (3, 10), (3, 12), (3, 24), (4, 9), (20, 10), (20, 12), (20, 18), (20, 24), (21, 14), (22, 12), (23, 12)]
 
 
@@ -793,6 +895,7 @@ def main():
         failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += colours(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += copying(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
+        failed += pictures(mac, ours, random.Random(a.seed), a.n // 5 or 1, a.only)
         failed += texts(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only, a.fonts)
         failed += drawing(mac, ours, random.Random(a.seed), a.n // 10 or 1, a.only)
         if not a.only or "Elems" in a.only: elementary(mac, ours, random.Random(a.seed), a.n)

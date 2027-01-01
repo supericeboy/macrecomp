@@ -33,6 +33,7 @@ void shape_clear(Shape *s);
 void shape_rect(Shape *s, int top, int left, int bottom, int right);
 void shape_row(Shape *s, int y, const int16_t *cols, int n);    /* appends; ignores an empty one */
 void shape_read(Shape *s, uint32_t region_handle);
+void shape_read_at(Shape *s, uint32_t region);          /* not behind a handle */
 int  shape_write(const Shape *s, uint32_t region_handle);       /* 0: no memory */
 int  shape_is_empty(const Shape *s);
 void shape_offset(Shape *s, int dh, int dv);

@@ -276,7 +276,7 @@ int mr_window_style(uint32_t d) { (void)d; return 0; } int mr_menu_is_standard(u
 uint32_t scroll_bars; int mr_control_style(uint32_t d) { return (d & 0xFFFFFF) == scroll_bars; }
 int own_palettes; void pm_front_changed(void), pm_window_closed(uint32_t);
 void mr_front_changed(void) { if (own_palettes) pm_front_changed(); } void mr_window_closed(uint32_t w) { if (own_palettes) pm_window_closed(w); } void mr_call(uint32_t p) { if (other) { other_call(p); if (gave_up) longjmp(out, 1); } }
-int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t), mm_trap(uint16_t), cm_trap(uint16_t), dm_trap(uint16_t), lm_trap(uint16_t), te_trap(uint16_t), pm_trap(uint16_t);
+int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t), mm_trap(uint16_t), cm_trap(uint16_t), dm_trap(uint16_t), lm_trap(uint16_t), te_trap(uint16_t), pm_trap(uint16_t), pt_trap(uint16_t);
 int toolbox_missing, mouse_points[64][2], mouse_moves, mouse_at, mouse_seen; unsigned char mouse_screen[1024 * 480];
 static void open_port(int colour)
 {
@@ -304,7 +304,7 @@ static void open_port(int colour)
 }
 void mr_toolbox(uint16_t w)
 {
-    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w) || te_trap(w) || pm_trap(w)) return;
+    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w) || te_trap(w) || pm_trap(w) || pt_trap(w)) return;
     if (other) { other(w); if (gave_up) longjmp(out, 1); return; }
     switch (w) {
     case 0xA86F: open_port(0); return;
@@ -318,7 +318,7 @@ void mr_toolbox(uint16_t w)
     default: if (!toolbox_missing) toolbox_missing = w; 
     }
 }
-int tried(int w) { gave_up = 0; if (setjmp(out)) return 0; return tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w) || te_trap(w) || pm_trap(w); }
+int tried(int w) { gave_up = 0; if (setjmp(out)) return 0; return tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w) || te_trap(w) || pm_trap(w) || pt_trap(w); }
 """
 
 
@@ -345,7 +345,7 @@ class Ours:
                     "extern int own_palettes; uint32_t pm_palette(uint32_t); int pm_index(uint32_t,int); uint32_t mr_palette(uint32_t w){ return own_palettes ? pm_palette(w) : palette; } int mr_palette_index(uint32_t p,int i){ return own_palettes ? pm_index(p,i) : p==palette ? slots[i] : -1; } void mr_device_changed(void){ changed++; }\n"
                     + HOST)
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", f'-DMACRECOMP_HOST="{host}"', "-I" + ROOT + "/include", src,
-                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", ROOT + "/runtime/menu.c", ROOT + "/runtime/control.c", ROOT + "/runtime/dialogs.c", ROOT + "/runtime/lists.c", ROOT + "/runtime/tedit.c", ROOT + "/runtime/palette.c", "-lm", "-o", lib], check=True)
+                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", ROOT + "/runtime/menu.c", ROOT + "/runtime/control.c", ROOT + "/runtime/dialogs.c", ROOT + "/runtime/lists.c", ROOT + "/runtime/tedit.c", ROOT + "/runtime/palette.c", ROOT + "/runtime/port.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
         self.lib.state.restype = ctypes.POINTER(State)
         self.s, self.mac = self.lib.state().contents, mac
@@ -2226,13 +2226,13 @@ class Palettes(Lists):
 
     def peek_rom(self, a, n): return bytes(self.mac.u.mem_read(a & 0xFFFFFF, n))
 
-    def step(self, w, args, arena=b"", ret=0, own=None):
+    def step(self, w, args, arena=b"", ret=0, own=None, d0=0):
         """A call on either side; own: its other arguments there, for handles are not the same."""
         out = []
         self.ours.lib.set_other(*self.calls); ctypes.c_int.in_dll(self.ours.lib, "own_palettes").value = 1
         self.lost, self.seen = None, []
         for m, q in zip(self.sides, (args, own or args)):
-            x = m.call(w, q, arena, ret=ret)
+            x = m.call(w, q, arena, d0=d0, ret=ret)
             out.append(None if x is None else x["out"][:ret] or True)
         self.ours.lib.set_other(None, None); ctypes.c_int.in_dll(self.ours.lib, "own_palettes").value = 0
         self.failed = self.mac.bad or self.lost or (None in out and f"not done {w:x} {sorted(k for k in self.mac.asked if k not in self.mac.shared and k[0].isalnum())} {self.mac.u.reg_read(UC_M68K_REG_PC):x}")
@@ -2321,6 +2321,186 @@ def screens(mac, ours, r, n, only, ready, system, files):
     return len(first)
 
 
+class Worlds(Palettes):
+    """Ports, pixel maps and off-screen worlds, one call after the other on both sides. Each
+    thing is a pair of addresses, and what there is at them has to be the same."""
+    AREA = 0xC52000
+
+    def setup(self, r, n=None):
+        ctypes.memmove(self.mac.mem, self.clean, len(self.clean)); self.mac.u.ctl_flush_tb()
+        self.ours.poke(0, self.mac.mem[:0x1000000]); self.ours.lib.handles_reset(); self.ours.lib.pm_reset(); self.other.u.ctl_flush_tb()
+        self.ports, self.worlds, self.maps, self.tables = [], [], [], []
+        self.peeks = self.peek_rom, self.ours.peek
+
+    def I(self, k, a): return struct.unpack(">I", self.peeks[k](a & 0xFFFFFF, 4))[0]
+    def do(self, w, *args, arena=b"", ret=0, sel=None):
+        """Arguments, the first one first, are bytes or a pair of addresses."""
+        both = [b"".join(q if isinstance(q, bytes) else P(">I", q[k]) for q in reversed(args)) for k in (0, 1)]
+        return self.step(w, both[0], arena, ret, own=both[1], d0=0 if sel is None else sel | len(both[0]) << 16)
+    def step(self, w, args, arena=b"", ret=0, own=None, d0=0):
+        out = super().step(w, args, arena, ret, own, d0)
+        if w in (0xA8EC, 0xAA18) and out[1] is None and out[0]:         # left to the host: here the other Mac
+            x = self.other.call(w, own, arena, ret=ret)
+            out[1] = x and (x["out"][:ret] or True)
+            self.failed = self.mac.bad or (out[1] is None and "the other Mac")
+        return out
+    def pair(self, out): return tuple(struct.unpack(">I", q)[0] if isinstance(q, bytes) and len(q) == 4 else 0 for q in out)
+    def out(self, a): return self.I(0, a), self.I(1, a)
+
+    def colours(self, k, h):
+        if not h & 0xFFFFFF: return None
+        q = self.I(k, h); head = self.peeks[k](q & 0xFFFFFF, 8); n = struct.unpack(">h", head[6:])[0]
+        return head[4:], self.peeks[k]((q + 8) & 0xFFFFFF, min(8 * (n + 1), max(0, self.size(self.peeks[k], h) - 8)) if n >= 0 else 0)
+    def pix(self, k, h, dots=True):
+        q = self.I(k, h); b = self.peeks[k](q & 0xFFFFFF, 50); v, row = struct.unpack(">h", b[14:16])[0], struct.unpack(">H", b[4:6])[0] & 0x3FFF
+        t, l, bo, ri = struct.unpack(">4h", b[6:14]); base = struct.unpack(">I", b[:4])[0]; rows = None
+        if v in (1, 2) and dots:
+            at = self.I(k, base) if v == 2 else base; wide = (ri - l) * struct.unpack(">h", b[32:34])[0]
+            rows = [self.peeks[k]((at + row * y) & 0xFFFFFF, (wide + 7) // 8) for y in range(bo - t)]
+            if wide & 7: rows = [q[:-1] + bytes([q[-1] & 0xFF00 >> (wide & 7) & 0xFF]) for q in rows]
+        return dict(map=b[4:42], base=None if v else b[:4], rows=rows, table=self.colours(k, struct.unpack(">I", b[42:46])[0]), more=b[46:])
+    def pattern(self, k, h):
+        q = self.I(k, h); b = self.peeks[k](q & 0xFFFFFF, 28); I = lambda o: struct.unpack(">I", b[o:o + 4])[0]
+        return b[:2], b[14:16], b[20:], self.pix(k, I(2)), self.peeks[k](self.I(k, I(6)) & 0xFFFFFF, 8)
+    def region(self, k, h):
+        q = self.I(k, h) & 0xFFFFFF; return self.peeks[k](q, struct.unpack(">H", self.peeks[k](q, 2))[0])
+    def port(self, k, p):
+        b = self.peeks[k](p & 0xFFFFFF, 108); I = lambda o: struct.unpack(">I", b[o:o + 4])[0]
+        x = dict(version=b[6:8], rect=b[16:24], vis=self.region(k, I(24)), clip=self.region(k, I(28)), rest=b[48:58] + b[66:])
+        if b[6] & 0xC0 == 0xC0:
+            v = self.I(k, I(8)); vb = self.peeks[k](v & 0xFFFFFF, 46); dev = struct.unpack(">I", vb[26:30])[0]
+            x.update(pen=b[12:16], colours=b[36:48], map=self.pix(k, I(2)), vars=vb[:26], back=self.pattern(k, I(32)), pens=self.pattern(k, I(58)), fill=self.pattern(k, I(62)))
+            if dev and b[7] & 1: x["device"] = self.device(k, dev)
+        else: x.update(bits=b[:2] + b[6:16], pats=b[32:48] + b[58:66])
+        return x
+    def device(self, k, h):
+        q = self.I(k, h); b = self.peeks[k](q & 0xFFFFFF, 62); I = lambda o: struct.unpack(">I", b[o:o + 4])[0]
+        n = self.size(self.peeks[k], I(6)) if I(6) else 0
+        return dict(head=b[:6], inverse=self.peeks[k]((self.I(k, I(6)) + 4) & 0xFFFFFF, n - 4) if n > 4 else 0, middle=b[10:22], map=self.pix(k, I(22)), rest=b[26:30] + b[34:])
+
+    def unlike(self, x, y, name=""):
+        if isinstance(x, dict) and isinstance(y, dict):
+            for q in {**x, **y}:
+                w = self.unlike(x.get(q), y.get(q), name + "." + q)
+                if w: return w
+            return None
+        if isinstance(x, (tuple, list)) and isinstance(y, (tuple, list)) and len(x) == len(y):
+            for i, (p, q) in enumerate(zip(x, y)):
+                w = self.unlike(p, q, f"{name}.{i}")
+                if w: return w
+            return None
+        if x == y: return None
+        if isinstance(x, bytes) and isinstance(y, bytes) and len(x) == len(y):
+            i = next(i for i in range(len(x)) if x[i] != y[i]); return f"{name} +{i}: {x[i:i + 24].hex()}/{y[i:i + 24].hex()}"
+        return f"{name}: {len(x) if isinstance(x, bytes) else str(x)[:80]}/{len(y) if isinstance(y, bytes) else str(y)[:80]}"
+
+    def differ(self):
+        if self.failed: return f"ROM: {self.mac.bad}" if self.mac.bad else f"ours: {self.failed}"
+        for what, seen in ((self.ports + self.worlds, self.port), (self.maps, lambda k, h: self.pix(k, h, False))):
+            for i, q in enumerate(what):
+                w = self.unlike(seen(0, q[0]), seen(1, q[1]), f"{'map' if what is self.maps else 'port'} {i} of {len(what)}")
+                if w: return w
+        name = lambda k, v: next((f"{i}" for i, q in enumerate(self.ports + self.worlds) if q[k] == v), hex(v))
+        now = [(name(k, self.I(k, self.I(k, self.mac.a5))), (lambda d: next((f"of {i}" for i, q in enumerate(self.worlds) if self.I(k, self.I(k, self.I(k, q[k] + 8)) + 26) == d), hex(d)))(self.I(k, 0xCC8))) for k in (0, 1)]
+        return None if now[0] == now[1] else f"now {now[0]}/{now[1]}"
+
+    def paint(self, r, world):
+        """Something in a world, as programs do it."""
+        m = [self.I(k, world[k] + 2) for k in (0, 1)]
+        self.do(0xAB1D, m, ret=2, sel=1); self.do(0xAB1D, world, P(">I", 0), sel=6)
+        for _ in range(3):
+            self.do(0xA862, P(">I", r.choice((33, 205, 341, 30, 409)))); t, l = r.randrange(0, 40), r.randrange(0, 40)
+            self.do(0xA8A2, P(">I", ARENA), arena=P(">4h", t, l, t + r.randrange(1, 40), l + r.randrange(1, 40)))
+        self.do(0xA862, P(">I", 33))
+
+
+def worlds(mac, ours, r, n, only, ready, system, files):
+    names = ("OpenCPort", "OpenPort", "InitCPort", "InitPort", "CloseCPort", "NewPixMap", "CopyPixMap", "NewGWorld", "UpdateGWorld", "DisposeGWorld", "LockPixels", "UnlockPixels", "SetGWorld", "GetGWorld",
+             "GetPixelsState", "SetPixelsState", "GetPixBaseAddr", "AllowPurgePixels", "NoPurgePixels", "GetGWorldDevice", "drawing in worlds", "CopyBits of worlds")
+    if not system or not ready or (only and not set(only) & {*names, "Worlds"}): return 0
+    mac.limit = 4000000000
+    given = Resources(mac, system, lambda kind, rid: kind in (b"WDEF", b"CDEF", b"wctb", b"cctb", b"PAT ", b"itl2", b"clut", b"MBDF", b"mitq", b"ics#", b"ics4", b"ics8", b"SICN") or (kind in (b"pmap", b"pixs") and rid < 0))
+    before = bytes(mac.mem[:0x1000000])
+    d = Worlds(mac, ours, ready, given, files)
+    for i, k in enumerate([k for k in given.have if k[0] in (b"WDEF", b"CDEF", b"cctb", b"clut")]): ours.lib.add_font(160 + i, struct.unpack(">I", k[0])[0], k[1], given.have[k])
+    tally, first = {}, {}
+    for case in range(n * 2):
+        d.setup(r)
+        for _ in range(r.randrange(2, 9)):
+            d.failed, note, said = None, "", None
+            have = [i for i, q in enumerate(names) if i in (0, 1, 5, 7) or (i in (2, 3, 4) and d.ports) or (i == 6 and len(d.maps) > 1) or (i == 20 and d.worlds) or (i == 21 and len(d.worlds) > 1) or (7 < i < 20 and d.worlds)]
+            what = r.choice(have + [7] * 3 + ([8] * 4 if d.worlds else []) + ([20, 21] * 3 if 21 in have else []))
+            world = r.choice(d.worlds) if d.worlds else None; m = world and [d.I(k, world[k] + 2) for k in (0, 1)]
+            if what in (0, 1):
+                a = next(d.AREA + 0x80 * i for i in range(99) if (d.AREA + 0x80 * i,) * 2 not in d.ports)
+                d.do(0xAA00 if what == 0 else 0xA86F, P(">I", a)); d.ports.append((a, a))
+            elif what in (2, 3, 4):
+                p = r.choice([q for q in d.ports if what == 4 or (d.I(0, q[0] + 4) & 0xC000 == 0xC000) == (what == 2)] or [None])
+                if not p: continue
+                d.do((0xAA01, 0xA86D, 0xA87D)[what - 2], p)
+                if what == 4: d.ports.remove(p)
+            elif what == 5: d.maps.append(d.pair(d.do(0xAA03, ret=4)))
+            elif what == 6: d.do(0xAA05, *r.sample(d.maps, 2))
+            elif what in (7, 8):
+                depth = r.choice((0, 0, 1, 2, 4, 8, 8, 8, 16, 32)); t, l = r.choice((0, 0, 7, -30)), r.choice((0, 0, 5, -12))
+                box = (t, l, t + r.randrange(1, 90), l + r.randrange(1, 120)); flags = r.choice((0, 0, 0, 4, 1 << 28, 1 << 28, 1 << 29, 1 << 29, 3 << 28)) if what == 8 else 0
+                table = P(">I", 0)
+                if depth in (1, 2, 4, 8) and r.random() < .3:
+                    table = d.pair(d.do(0xAA18, P(">h", depth), ret=4)); seed = P(">I", r.choice((0x1000, 0x1001)) + depth)      # other seeds are as GetCTable liked
+                    for k, side in enumerate((d.mac.u.mem_write, d.ours.poke)): side(d.I(k, table[k]) & 0xFFFFFF, seed)
+                if what == 8 and r.random() < .3: q = d.peeks[0](d.I(0, m[0]) & 0xFFFFFF, 34); depth, box = struct.unpack(">h", q[32:])[0], struct.unpack(">4h", q[6:14])
+                note = f"depth {depth} {box} {'its table' if isinstance(table, tuple) else ''} flags {flags:x}"
+                arena = P(">4h", *box).ljust(64, b"\0")
+                if what == 8 or what == 9:                  # a ROM leaves TheGDevice at what is no more
+                    for side in (d.mac.u.mem_write, d.ours.poke): side(0xCC8, P(">I", d.long(0x8A4)))
+                if what == 8: # the world's address is not the same on the two sides
+                    d.mac.u.mem_write(d.AREA - 8, P(">I", world[0])); d.ours.poke(d.AREA - 8, P(">I", world[1]))
+                    t, l, b, q = struct.unpack(">4h", d.peeks[0](world[0] + 16, 8)); high, wide = b - t, q - l
+                x = d.do(0xAB1D, P(">I", d.AREA - 8), P(">h", depth), P(">I", ARENA), table, P(">I", 0), P(">I", flags), arena=arena, ret=4 if what == 8 else 2, sel=3 if what == 8 else 0)
+                if x[0] != x[1] and not d.failed: said = f"{x[0].hex()}/{x[1].hex()}"
+                q = d.out(d.AREA - 8)
+                if what == 7 and q[0]: d.worlds.append(q)
+                elif what == 8 and q[0]: d.worlds[d.worlds.index(world)] = q
+                grown = what == 8 and flags & 1 << 28 and (box[2] - box[0] > high or box[3] - box[1] > wide)
+                kept = flags & 0x30000000 and not grown or (what == 8 and not x[0][1] & 0x10 or x[0][0] & 0x80)
+                if all(q) and not said and not d.failed and not kept:            # a new one's pixels are any
+                    for k, side in enumerate((d.mac.u.mem_write, d.ours.poke)):
+                        h = d.I(k, d.I(k, q[k] + 2)); b = d.I(k, h); b = d.I(k, b) if d.peeks[k]((h + 14) & 0xFFFFFF, 2)[1] == 2 else b; side(b & 0xFFFFFF, bytes((d.I(k, h + 4) >> 16 & 0x3FFF) * (box[2] - box[0])))
+                if what == 7 and bool(q[0]) != bool(q[1]): said = f"{q}"
+            elif what == 9: d.do(0xAB1D, world, sel=4); d.worlds.remove(world)
+            elif what in (10, 11, 17, 18): d.do(0xAB1D, m, ret=2 if what == 10 else 0, sel={10: 1, 11: 2, 17: 11, 18: 12}[what])
+            elif what == 12: d.do(0xAB1D, r.choice(d.ports + d.worlds), r.choice((P(">I", 0), P(">I", d.long(0x8A4)))), sel=6)
+            elif what == 13: d.do(0xAB1D, P(">I", ARENA + 72), P(">I", ARENA + 76), sel=5)
+            elif what in (14, 16, 19):
+                x = d.pair(d.do(0xAB1D, world if what == 19 else m, ret=4, sel={14: 13, 16: 15, 19: 18}[what])); note = f"{x[0]:x}/{x[1]:x}"
+                if what == 14 and x[0] != x[1]: said = note
+                if what == 19 and (x[0] == d.I(0, 0x8A4)) != (x[1] == d.I(1, 0x8A4)): said = note
+                if what == 16:
+                    own = [q if d.peeks[k]((d.I(k, m[k]) + 14) & 0xFFFFFF, 2)[1] != 2 else d.I(k, q) for k, q in enumerate(d.I(k, m[k]) and d.I(k, d.I(k, m[k])) for k in (0, 1))]
+                    same = [(x[k] ^ own[k]) & 0xFFFFFF == 0 for k in (0, 1)]
+                    if same[0] != same[1]: said = note
+            elif what == 15: note = f"{(q := r.choice((0, 0x40, 0x80, 0xC0))):x}"; d.do(0xAB1D, m, P(">I", q), sel=14)
+            elif what == 20: d.paint(r, world)
+            else:
+                u, v = r.sample(d.worlds, 2)
+                for q in (u, v): d.do(0xAB1D, [d.I(k, q[k] + 2) for k in (0, 1)], ret=2, sel=1)
+                d.do(0xAB1D, v, P(">I", 0), sel=6)
+                d.do(0xA8EC, [q + 2 for q in u], [q + 2 for q in v], [q + 16 for q in u], [q + 16 for q in v], P(">h", 0), P(">I", 0))
+            said = said or d.differ()
+            t = tally.setdefault(names[what], [0, 0]); t[1] += 1
+            if said:
+                if os.environ.get("EACH"): print("   ", case, names[what], note, said[:300], flush=True)
+                first.setdefault(names[what], f"{note} {said}"); break
+            t[0] += 1
+    for name in names:
+        good, ran = tally.get(name, (0, 0))
+        print(f"{name:20} {good}/{ran}" + (f"  {first[name][:500]}" if name in first else ""), flush=True)
+    mac.u.mem_unmap(0xF9800000, 0x100000)
+    ctypes.memmove(mac.mem, before, len(before)); mac.u.ctl_flush_tb()
+    mac.limit = Mac.limit
+    return len(first)
+
+
 def box_of(r):
     t, l = r.randrange(-20, 200), r.randrange(-20, 300)
     return t, l, t + r.randrange(-1, 150), l + r.randrange(-1, 150)
@@ -2373,6 +2553,7 @@ def main():
         failed += lists(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
         failed += edits(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
         failed += screens(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
+        failed += worlds(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
         failed += regions(mac, ours, random.Random(a.seed), a.n, a.only)
         failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += colours(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)

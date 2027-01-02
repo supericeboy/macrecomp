@@ -29,6 +29,7 @@ add_library(macrecomp STATIC
     runtime/lists.c         # lists, likewise
     runtime/tedit.c         # TextEdit, likewise
     runtime/palette.c       # palettes, likewise
+    runtime/port.c          # ports and off-screen worlds, likewise
 )
 target_compile_definitions(macrecomp PRIVATE MACRECOMP_NO_TRAP_STUB)
 target_include_directories(macrecomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

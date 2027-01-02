@@ -40,8 +40,28 @@ static unsigned cell_of(Colour c, int bits)
     return (unsigned)(c.red >> s) << 2 * bits | (unsigned)(c.green >> s) << bits | (unsigned)c.blue >> s;
 }
 
+/* Tables that are all grey go by brightness; of two as near, the darker. */
+static int make_grey(void)
+{
+    const int bits = Inverse.bits, mask = (1 << bits) - 1, n = Inverse.count;
+    uint8_t near[256];
+    for (int i = 0; i < n; i++) if (Inverse.rgb[i].red != Inverse.rgb[i].green || Inverse.rgb[i].green != Inverse.rgb[i].blue) return 0;
+    for (int y = 0; y < 256; y++) {
+        int best = -1, distance = 256;
+        for (int i = 0; i < n; i++) {
+            const int grey = Inverse.rgb[i].red >> 8, d = abs(grey - y);
+            if (Inverse.entry[i][0] & (RESERVED >> 8) || d > distance || (d == distance && best >= 0 && grey >= Inverse.rgb[best].red >> 8)) continue;
+            best = i; distance = d;
+        }
+        near[y] = (uint8_t)(best < 0 ? 0 : best);
+    }
+    for (int c = 0; c < 1 << 3 * bits; c++) Inverse.cell[c] = near[(5 * (c >> 2 * bits) + 9 * (c >> bits & mask) + 2 * (c & mask)) << 1 >> (bits - 3)];
+    for (int i = 0; i < n; i++) Inverse.next[i] = (uint8_t)i;
+    return 1;
+}
 static void make_inverse(void)
 {
+    if (make_grey()) return;
     static uint16_t queue[1 << 15];
     static uint8_t filled[1 << 15];
     const int bits = Inverse.bits, side = 1 << bits, n = Inverse.count;

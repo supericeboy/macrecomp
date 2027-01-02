@@ -177,18 +177,14 @@ static int entry_pixel(int i, uint32_t *pixel, Colour *colour)
 {
     const uint32_t palette = mr_palette(0), table = cl_device_table();
     if (!palette || !table || i < 0 || i >= (int)m68k_r16(m68k_r32(palette))) return 0;
-    const uint32_t entry = palette_entry(palette, i);
+    const uint32_t entry = palette_entry(palette, i), given = m68k_r16(entry + 10) & 0x8000;
     int usage = (int)m68k_r16(entry + 6) & 0x7FFF;
     const int own = mr_palette_index(palette, i), depth = (int)m68k_r16(device_map() + 32);
     /* Bits 8 to 13 bar an entry from screens of 2, 4 and 8 bits, grey and colour each. */
     const int coloured = (int)m68k_r16(m68k_r32(m68k_r32(THE_DEVICE)) + 20) & 1;
-    if (depth >= 2 && usage & (0x100 << ((depth == 2 ? 0 : depth == 4 ? 2 : 4) + coloured))) return 0;
-    usage &= ~0x3F00;
-    if (usage & ~(TOLERANT | ANIMATED | EXPLICIT)) return 0;
-    if (usage == (EXPLICIT | TOLERANT)) return 0;
-    if ((usage & ANIMATED) && own < 0) return 0;
-    if (usage & EXPLICIT) *pixel = (uint32_t)i & m68k_r16(table + 6);
-    else if (usage & ANIMATED) *pixel = (uint32_t)own;
+    if (depth >= 2 && usage & (0x100 << ((depth == 2 ? 0 : depth == 4 ? 2 : 4) + coloured))) usage = 0;
+    if ((usage & EXPLICIT) && (!(usage & (TOLERANT | ANIMATED)) || given)) *pixel = (uint32_t)i & m68k_r16(table + 6);
+    else if ((usage & ANIMATED) && own >= 0) *pixel = (uint32_t)own;
     else *pixel = cl_pixel(cl_read(entry));
     *colour = cl_colour(*pixel);
     return 1;
@@ -201,9 +197,10 @@ static int palette_trap(uint16_t w)
     Colour c;
     switch (w) {
     case 0xAA97: case 0xAA98: {                                 /* PmForeColor, PmBackColor */
-        if ((m68k_r16(port + PORT_VERSION) & 0xC000) != 0xC000 || m68k_r32(port + PIC_SAVE)) return 0;
-        if (!entry_pixel((int16_t)m68k_r16(SP), &pixel, &c)) return 0;
+        if (m68k_r32(port + PIC_SAVE)) return 0;
+        const int i = (int16_t)m68k_r16(SP);
         SP += 2;
+        if ((m68k_r16(port + PORT_VERSION) & 0xC000) != 0xC000 || !entry_pixel(i, &pixel, &c)) return 1;
         write(port + (w == 0xAA97 ? FG_RGB : BK_RGB), c);
         m68k_w32(port + (w == 0xAA97 ? FG_COLOR : BK_COLOR), pixel);
         return 1;

@@ -274,8 +274,9 @@ uint32_t mr_pointer_new(uint32_t n) { return other ? ask(0xA11E, n, 0, 1) : 0xF8
 void mr_pointer_dispose(uint32_t p) { if (other) ask(0xA01F, 0, p, 0); }
 int mr_window_style(uint32_t d) { (void)d; return 0; } int mr_menu_is_standard(uint32_t d) { (void)d; return 1; }
 uint32_t scroll_bars; int mr_control_style(uint32_t d) { return (d & 0xFFFFFF) == scroll_bars; }
-void mr_front_changed(void) {} void mr_window_closed(uint32_t w) { (void)w; } void mr_call(uint32_t p) { if (other) { other_call(p); if (gave_up) longjmp(out, 1); } }
-int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t), mm_trap(uint16_t), cm_trap(uint16_t), dm_trap(uint16_t), lm_trap(uint16_t), te_trap(uint16_t);
+int own_palettes; void pm_front_changed(void), pm_window_closed(uint32_t);
+void mr_front_changed(void) { if (own_palettes) pm_front_changed(); } void mr_window_closed(uint32_t w) { if (own_palettes) pm_window_closed(w); } void mr_call(uint32_t p) { if (other) { other_call(p); if (gave_up) longjmp(out, 1); } }
+int tu_trap(uint16_t), rg_trap(uint16_t), dr_trap(uint16_t), cl_trap(uint16_t), tx_trap(uint16_t), wm_trap(uint16_t), mm_trap(uint16_t), cm_trap(uint16_t), dm_trap(uint16_t), lm_trap(uint16_t), te_trap(uint16_t), pm_trap(uint16_t);
 int toolbox_missing, mouse_points[64][2], mouse_moves, mouse_at, mouse_seen; unsigned char mouse_screen[1024 * 480];
 static void open_port(int colour)
 {
@@ -303,7 +304,7 @@ static void open_port(int colour)
 }
 void mr_toolbox(uint16_t w)
 {
-    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w) || te_trap(w)) return;
+    if (tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w) || te_trap(w) || pm_trap(w)) return;
     if (other) { other(w); if (gave_up) longjmp(out, 1); return; }
     switch (w) {
     case 0xA86F: open_port(0); return;
@@ -317,7 +318,7 @@ void mr_toolbox(uint16_t w)
     default: if (!toolbox_missing) toolbox_missing = w; 
     }
 }
-int tried(int w) { gave_up = 0; if (setjmp(out)) return 0; return tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w) || te_trap(w); }
+int tried(int w) { gave_up = 0; if (setjmp(out)) return 0; return tu_trap(w) || rg_trap(w) || dr_trap(w) || cl_trap(w) || tx_trap(w) || wm_trap(w) || mm_trap(w) || cm_trap(w) || dm_trap(w) || lm_trap(w) || te_trap(w) || pm_trap(w); }
 """
 
 
@@ -341,10 +342,10 @@ class Ours:
                     "#include <string.h>\nstatic uint32_t fonts[256][3]; void add_font(int i,uint32_t t,int id,uint32_t h){ fonts[i][0]=t; fonts[i][1]=(uint32_t)id; fonts[i][2]=h; }\n"
                     "uint32_t mr_resource(uint32_t t,int id){ for (int i=0;i<256;i++) if (fonts[i][0]==t && fonts[i][1]==(uint32_t)id) return fonts[i][2]; return 0; }\n"
                     "static uint32_t palette; static int slots[256], changed; void set_palette(uint32_t p,int *s,int n){ palette=p; for(int i=0;i<n;i++) slots[i]=s[i]; }\n"
-                    "uint32_t mr_palette(uint32_t w){ (void)w; return palette; } int mr_palette_index(uint32_t p,int i){ return p==palette ? slots[i] : -1; } void mr_device_changed(void){ changed++; }\n"
+                    "extern int own_palettes; uint32_t pm_palette(uint32_t); int pm_index(uint32_t,int); uint32_t mr_palette(uint32_t w){ return own_palettes ? pm_palette(w) : palette; } int mr_palette_index(uint32_t p,int i){ return own_palettes ? pm_index(p,i) : p==palette ? slots[i] : -1; } void mr_device_changed(void){ changed++; }\n"
                     + HOST)
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-shared", "-fPIC", f'-DMACRECOMP_HOST="{host}"', "-I" + ROOT + "/include", src,
-                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", ROOT + "/runtime/menu.c", ROOT + "/runtime/control.c", ROOT + "/runtime/dialogs.c", ROOT + "/runtime/lists.c", ROOT + "/runtime/tedit.c", "-lm", "-o", lib], check=True)
+                        ROOT + "/runtime/toolutil.c", ROOT + "/runtime/sane.c", ROOT + "/runtime/region.c", ROOT + "/runtime/draw.c", ROOT + "/runtime/colour.c", ROOT + "/runtime/text.c", ROOT + "/runtime/window.c", ROOT + "/runtime/menu.c", ROOT + "/runtime/control.c", ROOT + "/runtime/dialogs.c", ROOT + "/runtime/lists.c", ROOT + "/runtime/tedit.c", ROOT + "/runtime/palette.c", "-lm", "-o", lib], check=True)
         self.lib = ctypes.CDLL(lib)
         self.lib.state.restype = ctypes.POINTER(State)
         self.s, self.mac = self.lib.state().contents, mac
@@ -2198,6 +2199,128 @@ def edits(mac, ours, r, n, only, ready, system, files):
     return failed
 
 
+class Palettes(Lists):
+    """Three colour windows that get palettes, one call after the other on both sides."""
+    def __init__(self, mac, *a):
+        super().__init__(mac, *a)
+        self.sides = mac, self.ours
+        mac.u.mem_map(0xF9800000, 0x100000)             # the video card
+
+        def driver(u, a, n, _):                 # takes the colours at once; the real one waits for the beam
+            pb, sp = u.reg_read(UC_M68K_REG_A0) & 0xFFFFFF, u.reg_read(UC_M68K_REG_A7)
+            u.mem_write(pb + 16, bytes(2)); u.reg_write(UC_M68K_REG_D0, 0)
+            u.reg_write(UC_M68K_REG_A7, sp + 4); u.reg_write(UC_M68K_REG_PC, struct.unpack(">I", u.mem_read(sp, 4))[0])
+        mac.u.hook_add(UC_HOOK_CODE, driver, begin=mac.vec(0xA004), end=mac.vec(0xA004))
+
+    def setup(self, r, n=None):
+        ctypes.memmove(self.mac.mem, self.clean, len(self.clean)); self.mac.u.ctl_flush_tb()
+        if r.random() < .6:                     # a fresh screen: nobody has any of its entries
+            q = self.table(self.peek_rom)[0]
+            for i in range(1, 255): self.mac.u.mem_write(q + 8 + 8 * i, bytes(2))
+        self.ours.poke(0, self.mac.mem[:0x1000000]); self.ours.lib.handles_reset(); self.ours.lib.pm_reset(); self.other.u.ctl_flush_tb()
+        self.palettes, self.n = [], r.randrange(2, 4)
+        for k in range(self.n):
+            stack, arena, w = self.new(k, 2, self.box(r), b"", r.random() < .9)
+            self.step(w, stack, arena, 4)
+        self.settle()
+
+    def peek_rom(self, a, n): return bytes(self.mac.u.mem_read(a & 0xFFFFFF, n))
+
+    def step(self, w, args, arena=b"", ret=0, own=None):
+        """A call on either side; own: its other arguments there, for handles are not the same."""
+        out = []
+        self.ours.lib.set_other(*self.calls); ctypes.c_int.in_dll(self.ours.lib, "own_palettes").value = 1
+        self.lost, self.seen = None, []
+        for m, q in zip(self.sides, (args, own or args)):
+            x = m.call(w, q, arena, ret=ret)
+            out.append(None if x is None else x["out"][:ret] or True)
+        self.ours.lib.set_other(None, None); ctypes.c_int.in_dll(self.ours.lib, "own_palettes").value = 0
+        self.failed = self.mac.bad or self.lost or (None in out and f"not done {w:x} {sorted(k for k in self.mac.asked if k not in self.mac.shared and k[0].isalnum())} {self.mac.u.reg_read(UC_M68K_REG_PC):x}")
+        return out
+
+    def settle(self):
+        for k in range(self.n): self.step(0xA873, P(">I", self.AT + 0x200 * k)); self.step(0xA92A, P(">I", ARENA), P(">4h", -900, -900, 900, 900))
+
+    def table(self, peek):
+        I = lambda a: struct.unpack(">I", peek(a & 0xFFFFFF, 4))[0]
+        q = I(I(I(I(I(I(0x8A4)) + 22)) + 42)) & 0xFFFFFF
+        return q, [struct.unpack(">4H", peek(q + 8 + 8 * i, 8)) for i in range(256)]
+
+    def fate(self, peek, h):
+        q = struct.unpack(">I", peek(h & 0xFFFFFF, 4))[0]
+        e = [struct.unpack(">3Hhh2H", peek(q + 16 + 16 * i, 14)) for i in range(struct.unpack(">h", peek(q & 0xFFFFFF, 2))[0])]
+        return [(c[:3], c[3], c[4], c[6] & 255 if c[3] & 4 and c[6] & 0x8000 else None) for c in e]
+
+    def differ(self):
+        if self.failed: return f"ROM: {self.mac.bad}" if self.mac.bad else f"ours: {self.failed}"
+        peeks = self.peek_rom, self.ours.peek
+        a, b = [self.table(q)[1] for q in peeks]
+        d = [i for i in range(256) if a[i] != b[i]]
+        if d: return f"{len(d)} entries, first {d[0]}: {[f'{v:x}' for v in a[d[0]]]}/{[f'{v:x}' for v in b[d[0]]]}"
+        for k, (p, q) in enumerate(self.palettes):
+            x, y = self.fate(peeks[0], p), self.fate(peeks[1], q)
+            if x != y: i = next(i for i, (e, f) in enumerate(zip(x, y)) if e != f); return f"palette {k} entry {i}: {x[i]}/{y[i]}"
+        a, b = [Windows.see(self, q) for q in peeks]
+        for k in a["order"]:
+            if a[k]["update"] != b[k]["update"]: return f"update of {k}: {a[k]['update']}/{b[k]['update']}"
+        return None
+
+    def made(self, r):
+        """A palette on both sides."""
+        kinds = r.choice(((2,), (2,), (4,), (2, 4), (2, 4, 0, 8, 10, 12), (2, 0x1502, 4), (2, 0x3F02)))
+        n, tolerance = r.choice((1, 3, 8, 20, 32, 33, 60, 150, 256)), r.choice((0, 0, 0, 0x500, 0x3000))
+        base = [q[1:] for q in self.table(self.peek_rom)[1]]
+        entries = [(r.choice(base) if r.random() < .15 else tuple(r.randrange(65536) for _ in range(3)), r.choice(kinds)) for _ in range(n)]
+        out = self.step(0xAA91, P(">hhIh", tolerance, 2, 0, n), ret=4)
+        h = [struct.unpack(">I", q)[0] for q in out]
+        for side, p in zip((self.mac.u.mem_write, self.ours.poke), h):
+            q = struct.unpack(">I", (self.peek_rom if side == self.mac.u.mem_write else self.ours.peek)(p & 0xFFFFFF, 4))[0] & 0xFFFFFF
+            for i, (c, usage) in enumerate(entries): side(q + 16 + 16 * i, P(">3Hh", *c, usage - 65536 if usage > 32767 else usage))
+        self.palettes.append(tuple(h))
+        return h
+
+
+def screens(mac, ours, r, n, only, ready, system, files):
+    names = ("SetPalette", "ActivatePalette", "DisposePalette", "SelectWindow with palettes", "CloseWindow with palettes")
+    if not system or not ready or (only and not set(only) & {*names, "Palettes"}): return 0
+    mac.limit = 4000000000
+    given = Resources(mac, system, lambda kind, rid: kind in (b"WDEF", b"CDEF", b"wctb", b"cctb", b"PAT ", b"itl2", b"MBDF", b"mitq", b"ics#", b"ics4", b"ics8", b"SICN") or (kind in (b"pmap", b"pixs", b"clut") and rid < 0))
+    before = bytes(mac.mem[:0x1000000])
+    d = Palettes(mac, ours, ready, given, files)
+    for i, k in enumerate([k for k in given.have if k[0] in (b"WDEF", b"CDEF", b"cctb")]): ours.lib.add_font(160 + i, struct.unpack(">I", k[0])[0], k[1], given.have[k])
+    tally, first = {}, {}
+    for case in range(n * 2):
+        d.setup(r)
+        for _ in range(r.randrange(1, 6)):
+            k = r.randrange(d.n); w = P(">I", d.AT + 0x200 * k)
+            what = r.choice((0, 0, 0, 1, 2, 3, 3, 4)) if d.palettes else 0
+            name = names[what]
+            d.settle()
+            if what == 0:
+                p = d.made(r) if r.random() < .7 or not d.palettes else r.choice(d.palettes)
+                upd = P(">H", r.choice((0, 256, 0x8000, 0xA000, 0xC000, 0xE000)))
+                d.step(0xAA95, upd + P(">I", p[0]) + w, own=upd + P(">I", p[1]) + w); note = "%d entries" % len(d.fate(d.peek_rom, p[0]))
+            elif what == 1: d.step(0xAA94, w); note = ""
+            elif what == 2: p = d.palettes.pop(r.randrange(len(d.palettes))); d.step(0xAA93, P(">I", p[0]), own=P(">I", p[1])); note = ""
+            elif what == 3: d.step(0xA91F, w); note = ""
+            else:
+                if d.n < 2: break
+                d.n -= 1; d.step(0xA92D, P(">I", d.AT + 0x200 * d.n)); note = ""
+            said = d.differ()
+            t = tally.setdefault(name, [0, 0]); t[1] += 1
+            if said:
+                if os.environ.get("EACH"): print("   ", name, note, said[:300])
+                first.setdefault(name, f"{note} {said}"); break
+            t[0] += 1
+    for name in names:
+        good, ran = tally.get(name, (0, 0))
+        print(f"{name:26} {good}/{ran}" + (f"  {first[name][:500]}" if name in first else ""), flush=True)
+    mac.u.mem_unmap(0xF9800000, 0x100000)
+    ctypes.memmove(mac.mem, before, len(before)); mac.u.ctl_flush_tb()
+    mac.limit = Mac.limit
+    return len(first)
+
+
 def box_of(r):
     t, l = r.randrange(-20, 200), r.randrange(-20, 300)
     return t, l, t + r.randrange(-1, 150), l + r.randrange(-1, 150)
@@ -2249,6 +2372,7 @@ def main():
         failed += dialogs(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
         failed += lists(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
         failed += edits(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
+        failed += screens(mac, ours, random.Random(a.seed), a.n // 50 or 1, a.only, fonts, a.system, (a.rom, a.ram))
         failed += regions(mac, ours, random.Random(a.seed), a.n, a.only)
         failed += port_state(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
         failed += colours(mac, ours, random.Random(a.seed), a.n // 20 or 1, a.only)
